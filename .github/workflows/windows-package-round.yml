@@ -10,9 +10,9 @@ on:
         type: boolean
         default: false
     outputs:
-      finished:
-        description: 'Whether the package was built'
-        value: ${{ jobs.build.outputs.finished }}
+      out_of_time:
+        description: 'Whether the round stopped only because its time ran out, so that another one can continue'
+        value: ${{ jobs.build.outputs.out_of_time }}
 
 permissions:
   contents: read
@@ -22,7 +22,7 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 355
     outputs:
-      finished: ${{ steps.result.outputs.finished }}
+      out_of_time: ${{ steps.result.outputs.out_of_time }}
 
     steps:
       - uses: actions/checkout@v7
@@ -38,7 +38,8 @@ jobs:
           Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
           cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
             $name, $value = $_ -split '=', 2
-            if ($name -and $before[$name] -ne $value) { "$name=$value" >> $env:GITHUB_ENV }
+            # Visual Studio points VCPKG_ROOT to a vcpkg of its own, which lacks the ports that Ladybird's build on.
+            if ($name -and $name -ne 'VCPKG_ROOT' -and $before[$name] -ne $value) { "$name=$value" >> $env:GITHUB_ENV }
           }
 
       - name: Install the build tools
@@ -84,36 +85,44 @@ jobs:
           clang-cl --version; cmake --version; ccache --version; sccache --version
           ccache -M 4G
 
-      - name: Configure and build the dependencies
-        id: configure
-        continue-on-error: true
-        timeout-minutes: 290
+      # Runs a command until the time of the round is up, so that the caches can still be saved.
+      - name: Write the time limit script
         shell: pwsh
         run: |
           (Get-Date).ToUniversalTime().AddMinutes(290).ToString('o') > "$env:RUNNER_TEMP\deadline"
-          cmake --preset Distribution -B Build `
+          @'
+          $deadline = [DateTime]::Parse((Get-Content "$env:RUNNER_TEMP\deadline")).ToUniversalTime()
+          $process = Start-Process cmake -ArgumentList $args -NoNewWindow -PassThru
+          $null = $process.Handle
+          $left = [int][Math]::Max(1, ($deadline - (Get-Date).ToUniversalTime()).TotalMilliseconds)
+          if (-not $process.WaitForExit($left)) {
+            taskkill /T /F /PID $process.Id
+            Write-Host 'Out of time; the next round continues from the caches.'
+            'out_of_time=true' >> $env:GITHUB_OUTPUT
+            exit 1
+          }
+          exit $process.ExitCode
+          '@ > "$env:RUNNER_TEMP\timed-cmake.ps1"
+
+      - name: Configure and build the dependencies
+        id: configure
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          & "$env:RUNNER_TEMP\timed-cmake.ps1" --preset Distribution -B Build `
             -DLADYBIRD_ENABLE_LTO=OFF `
             -DLADYBIRD_GENERATE_SYMBOL_FILES=OFF `
             -DBUILD_TESTING=OFF
+          exit $LASTEXITCODE
 
-      # Stops when the time that is left from configuring runs out, so that the caches can still be saved.
       - name: Build Ladybird
         id: build
         if: steps.configure.outcome == 'success'
         continue-on-error: true
-        timeout-minutes: 300
         shell: pwsh
         run: |
-          $deadline = [DateTime]::Parse((Get-Content "$env:RUNNER_TEMP\deadline")).ToUniversalTime()
-          $build = Start-Process cmake -ArgumentList '--build', 'Build' -NoNewWindow -PassThru
-          $null = $build.Handle
-          $left = [int][Math]::Max(1, ($deadline - (Get-Date).ToUniversalTime()).TotalMilliseconds)
-          if (-not $build.WaitForExit($left)) {
-            taskkill /T /F /PID $build.Id
-            Write-Host 'Out of time; the next round continues from the caches.'
-            exit 1
-          }
-          exit $build.ExitCode
+          & "$env:RUNNER_TEMP\timed-cmake.ps1" --build Build
+          exit $LASTEXITCODE
 
       - name: Package
         id: package
@@ -134,15 +143,15 @@ jobs:
           path: Build/packages/ladybird-*.zip
           if-no-files-found: error
 
-      - name: Upload the logs of failed dependencies
-        if: ${{ !cancelled() && steps.configure.outcome == 'failure' }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: vcpkg-logs-${{ inputs.round }}
-          path: |
-            Build/vcpkg-manifest-install.log
-            Build/**/buildtrees/*/*.log
-          if-no-files-found: ignore
+      - name: Show the logs of a failed dependency
+        if: steps.configure.outcome == 'failure' && steps.configure.outputs.out_of_time != 'true'
+        shell: bash
+        run: |
+          find Build -path '*/buildtrees/*' -name '*.log' -mmin -5 -size +0 | while read -r log; do
+            echo "::group::$log"
+            tail -n 150 "$log"
+            echo '::endgroup::'
+          done
 
       - name: Stop the compiler caches
         if: ${{ !cancelled() }}
@@ -166,9 +175,12 @@ jobs:
         if: ${{ !cancelled() }}
         shell: bash
         run: |
+          out_of_time='${{ steps.configure.outputs.out_of_time || steps.build.outputs.out_of_time }}'
           if [[ '${{ steps.upload.outcome }}' == success ]]; then
-            echo 'finished=true' >> "$GITHUB_OUTPUT"
-          elif [[ '${{ inputs.last }}' == true ]]; then
-            echo '::error::The package was not finished in the last round'
+            exit 0
+          elif [[ "$out_of_time" == true && '${{ inputs.last }}' != true ]]; then
+            echo 'out_of_time=true' >> "$GITHUB_OUTPUT"
+          else
+            echo '::error::The package was not built'
             exit 1
           fi
