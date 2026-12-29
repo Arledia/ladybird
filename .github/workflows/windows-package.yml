@@ -1,0 +1,36 @@
+name: Build Windows package
+
+# Builds an unsigned, portable Windows ZIP on GitHub's own runners. A job there may run for six hours, which a build
+# from nothing can exceed, so each round stops in time and hands its caches to the next one.
+
+on:
+  push:
+    branches: [windows-build]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-package
+  cancel-in-progress: true
+
+jobs:
+  round-1:
+    uses: ./.github/workflows/windows-package-round.yml
+    with:
+      round: 1
+
+  round-2:
+    needs: round-1
+    if: needs.round-1.outputs.finished != 'true'
+    uses: ./.github/workflows/windows-package-round.yml
+    with:
+      round: 2
+
+  round-3:
+    needs: round-2
+    if: needs.round-2.outputs.finished != 'true'
+    uses: ./.github/workflows/windows-package-round.yml
+    with:
+      round: 3
+      last: true

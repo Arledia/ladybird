@@ -1,0 +1,166 @@
+name: Windows package round
+
+on:
+  workflow_call:
+    inputs:
+      round:
+        type: number
+        required: true
+      last:
+        type: boolean
+        default: false
+    outputs:
+      finished:
+        description: 'Whether the package was built'
+        value: ${{ jobs.build.outputs.finished }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2025
+    timeout-minutes: 355
+    outputs:
+      finished: ${{ steps.result.outputs.finished }}
+
+    steps:
+      - uses: actions/checkout@v7
+
+      # The build needs the environment of a Visual Studio command prompt.
+      - name: Load the Visual Studio environment
+        shell: pwsh
+        run: |
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * `
+            -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+          if (-not $vs) { throw 'No Visual Studio with the C++ tools' }
+          $before = @{}
+          Get-ChildItem env: | ForEach-Object { $before[$_.Name] = $_.Value }
+          cmd /c "`"$vs\VC\Auxiliary\Build\vcvars64.bat`" > nul && set" | ForEach-Object {
+            $name, $value = $_ -split '=', 2
+            if ($name -and $before[$name] -ne $value) { "$name=$value" >> $env:GITHUB_ENV }
+          }
+
+      - name: Install the build tools
+        shell: bash
+        run: |
+          for tool in ccache ninja nasm; do
+            command -v "$tool" > /dev/null || choco install -y --no-progress "$tool"
+          done
+          command -v pkg-config > /dev/null || choco install -y --no-progress pkgconfiglite
+
+      - name: Set up the build
+        uses: ./.github/actions/setup
+        id: setup
+        with:
+          os: Windows
+          arch: x86_64
+          toolchain: ClangCL
+          build_preset: Distribution
+          use_caches: false
+
+      - name: Restore the caches
+        uses: actions/cache/restore@v6
+        with:
+          path: |
+            .ccache
+            .sccache
+            Build/caches/vcpkg-binary-cache
+          key: windows-package-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.round }}
+          restore-keys: windows-package-
+
+      - name: Show the machine
+        shell: pwsh
+        run: |
+          Get-PSDrive -PSProvider FileSystem | Format-Table Name, Used, Free
+          clang-cl --version; cmake --version; ccache --version; sccache --version
+          ccache -M 4G
+
+      - name: Configure and build the dependencies
+        id: configure
+        continue-on-error: true
+        timeout-minutes: 290
+        shell: pwsh
+        run: |
+          (Get-Date).ToUniversalTime().AddMinutes(290).ToString('o') > "$env:RUNNER_TEMP\deadline"
+          cmake --preset Distribution -B Build `
+            -DLADYBIRD_ENABLE_LTO=OFF `
+            -DLADYBIRD_GENERATE_SYMBOL_FILES=OFF `
+            -DBUILD_TESTING=OFF
+
+      # Stops when the time that is left from configuring runs out, so that the caches can still be saved.
+      - name: Build Ladybird
+        id: build
+        if: steps.configure.outcome == 'success'
+        continue-on-error: true
+        timeout-minutes: 300
+        shell: pwsh
+        run: |
+          $deadline = [DateTime]::Parse((Get-Content "$env:RUNNER_TEMP\deadline")).ToUniversalTime()
+          $build = Start-Process cmake -ArgumentList '--build', 'Build' -NoNewWindow -PassThru
+          $null = $build.Handle
+          $left = [int][Math]::Max(1, ($deadline - (Get-Date).ToUniversalTime()).TotalMilliseconds)
+          if (-not $build.WaitForExit($left)) {
+            taskkill /T /F /PID $build.Id
+            Write-Host 'Out of time; the next round continues from the caches.'
+            exit 1
+          }
+          exit $build.ExitCode
+
+      - name: Package
+        id: package
+        if: steps.build.outcome == 'success'
+        working-directory: Build
+        shell: bash
+        run: |
+          cpack -G ZIP -B packages -D CPACK_COMPONENTS_ALL=ladybird_Runtime \
+            -D CPACK_COMPONENT_INCLUDE_TOPLEVEL_DIRECTORY=ON
+          ls -l packages
+
+      - name: Upload the package
+        id: upload
+        if: steps.package.outcome == 'success'
+        uses: actions/upload-artifact@v7
+        with:
+          name: ladybird-windows-x64
+          path: Build/packages/ladybird-*.zip
+          if-no-files-found: error
+
+      - name: Upload the logs of failed dependencies
+        if: ${{ !cancelled() && steps.configure.outcome == 'failure' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: vcpkg-logs-${{ inputs.round }}
+          path: |
+            Build/vcpkg-manifest-install.log
+            Build/**/buildtrees/*/*.log
+          if-no-files-found: ignore
+
+      - name: Stop the compiler caches
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          sccache --stop-server || true
+          ccache -s || true
+
+      - name: Save the caches
+        if: ${{ !cancelled() }}
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .ccache
+            .sccache
+            Build/caches/vcpkg-binary-cache
+          key: windows-package-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.round }}
+
+      - name: Report the result
+        id: result
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          if [[ '${{ steps.upload.outcome }}' == success ]]; then
+            echo 'finished=true' >> "$GITHUB_OUTPUT"
+          elif [[ '${{ inputs.last }}' == true ]]; then
+            echo '::error::The package was not finished in the last round'
+            exit 1
+          fi
