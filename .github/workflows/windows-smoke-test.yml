@@ -47,7 +47,8 @@ jobs:
         run: |
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $exe = (Get-ChildItem app -Recurse -Filter ladybird.exe | Select-Object -First 1).FullName
-          $p = Start-Process $exe -ArgumentList '--temporary-profile','https://ladybird.org' -PassThru -RedirectStandardOutput gout.txt -RedirectStandardError gerr.txt
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          $p = Start-Process $exe -ArgumentList 'https://ladybird.org' -PassThru -RedirectStandardOutput gout.txt -RedirectStandardError gerr.txt
           $null = $p.Handle
           Start-Sleep 25
           Add-Type -AssemblyName System.Windows.Forms, System.Drawing
@@ -56,6 +57,8 @@ jobs:
           [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
           $bmp.Save("$PWD\window.png")
           $root = Split-Path $exe
+          "TEMP: $env:TEMP"
+          Get-ChildItem $env:TEMP -Recurse -Include *.socket, *.pid, startup.lock -ErrorAction SilentlyContinue | ForEach-Object { "$($_.FullName.Length) $($_.FullName)" }
           Get-Process | Where-Object { $_.Path -like "$root*" } | Format-Table Name, Id, MainWindowTitle
           $gone = $p.HasExited
           if ($gone) { Write-Host "exit code $($p.ExitCode)" } else { taskkill /T /F /PID $p.Id }
