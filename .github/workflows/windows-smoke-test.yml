@@ -1,0 +1,72 @@
+name: Smoke test the Windows package
+
+on:
+  push:
+    branches: [windows-smoke-test]
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  test:
+    runs-on: windows-2025
+    timeout-minutes: 15
+    steps:
+      - name: Download the package
+        uses: actions/download-artifact@v8
+        with:
+          name: ladybird-windows-x64
+          run-id: 52610121922
+          github-token: ${{ github.token }}
+
+      - name: Unpack and list the package
+        shell: pwsh
+        run: |
+          Expand-Archive ladybird-Windows-x64.zip -DestinationPath app
+          Get-ChildItem app -Recurse -File | Sort-Object Length -Descending | Select-Object -First 25 Length, FullName | Format-Table -AutoSize -Wrap
+          Get-ChildItem app -Recurse -Filter *.exe | ForEach-Object FullName
+
+      - name: Load a page without a window
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $env:LADYBIRD_ATTACH_CONSOLE = '1'
+          $exe = (Get-ChildItem app -Recurse -Filter ladybird.exe | Select-Object -First 1).FullName
+          $p = Start-Process $exe -ArgumentList '--headless=screenshot','--temporary-profile','--screenshot-delay','8','--screenshot-path',"$PWD\page.png",'https://example.com' `
+            -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+          $null = $p.Handle
+          if (-not $p.WaitForExit(90000)) { Write-Host 'did not exit'; taskkill /T /F /PID $p.Id }
+          Write-Host "exit code $($p.ExitCode)"
+          Get-Content out.txt, err.txt -Tail 60
+          if (-not (Test-Path page.png)) { throw 'No screenshot' }
+
+      - name: Open the browser window
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = (Get-ChildItem app -Recurse -Filter ladybird.exe | Select-Object -First 1).FullName
+          $p = Start-Process $exe -ArgumentList '--temporary-profile','https://ladybird.org' -PassThru -RedirectStandardOutput gout.txt -RedirectStandardError gerr.txt
+          $null = $p.Handle
+          Start-Sleep 25
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\window.png")
+          $root = Split-Path $exe
+          Get-Process | Where-Object { $_.Path -like "$root*" } | Format-Table Name, Id, MainWindowTitle
+          $gone = $p.HasExited
+          if ($gone) { Write-Host "exit code $($p.ExitCode)" } else { taskkill /T /F /PID $p.Id }
+          Get-Content gout.txt, gerr.txt -Tail 60
+          if ($gone) { throw 'The browser closed by itself' }
+
+      - name: Print the screenshots
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for f in page window; do
+            [ -f $f.png ] || continue
+            echo "BEGIN $f"; base64 -w 4000 $f.png; echo "END $f"
+          done
