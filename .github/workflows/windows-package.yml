@@ -34,3 +34,12 @@ jobs:
     with:
       round: 3
       last: true
+
+  # A build without link-time optimization needs less memory, so there is a package even if that fails.
+  plain:
+    uses: ./.github/workflows/windows-package-round.yml
+    with:
+      round: 1
+      last: true
+      lto: false
+      artifact: ladybird-windows-x64-plain

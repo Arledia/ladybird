@@ -9,6 +9,13 @@ on:
       last:
         type: boolean
         default: false
+      lto:
+        description: 'Whether to optimize at link time, as the releases of Ladybird do'
+        type: boolean
+        default: true
+      artifact:
+        type: string
+        default: ladybird-windows-x64
     outputs:
       out_of_time:
         description: 'Whether the round stopped only because its time ran out, so that another one can continue'
@@ -23,6 +30,7 @@ jobs:
     timeout-minutes: 355
     outputs:
       out_of_time: ${{ steps.result.outputs.out_of_time }}
+      built: ${{ steps.upload.outcome == 'success' }}
 
     steps:
       - uses: actions/checkout@v7
@@ -50,14 +58,6 @@ jobs:
           done
           command -v pkg-config > /dev/null || choco install -y --no-progress pkgconfiglite
 
-          # The setup action unpacks a ZIP with unzip, which these runners lack. The tar of Windows reads ZIPs as well.
-          if ! command -v unzip > /dev/null; then
-            mkdir -p "$RUNNER_TEMP/shims"
-            printf '#!/usr/bin/env bash\nexec /c/Windows/System32/tar.exe -xf "$1"\n' > "$RUNNER_TEMP/shims/unzip"
-            chmod +x "$RUNNER_TEMP/shims/unzip"
-            cygpath -w "$RUNNER_TEMP/shims" >> "$GITHUB_PATH"
-          fi
-
       - name: Set up the build
         uses: ./.github/actions/setup
         id: setup
@@ -75,8 +75,10 @@ jobs:
             .ccache
             .sccache
             Build/caches/vcpkg-binary-cache
-          key: windows-package-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.round }}
-          restore-keys: windows-package-
+          key: windows-package-lto-${{ inputs.lto }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.round }}
+          restore-keys: |
+            windows-package-lto-${{ inputs.lto }}-
+            windows-package-
 
       - name: Show the machine
         shell: pwsh
@@ -110,7 +112,7 @@ jobs:
         shell: pwsh
         run: |
           & "$env:RUNNER_TEMP\timed-cmake.ps1" --preset Distribution -B Build `
-            -DLADYBIRD_ENABLE_LTO=OFF `
+            -DLADYBIRD_ENABLE_LTO=${{ inputs.lto && 'ON' || 'OFF' }} `
             -DLADYBIRD_GENERATE_SYMBOL_FILES=OFF `
             -DBUILD_TESTING=OFF
           exit $LASTEXITCODE
@@ -139,7 +141,7 @@ jobs:
         if: steps.package.outcome == 'success'
         uses: actions/upload-artifact@v7
         with:
-          name: ladybird-windows-x64
+          name: ${{ inputs.artifact }}
           path: Build/packages/ladybird-*.zip
           if-no-files-found: error
 
@@ -168,7 +170,7 @@ jobs:
             .ccache
             .sccache
             Build/caches/vcpkg-binary-cache
-          key: windows-package-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.round }}
+          key: windows-package-lto-${{ inputs.lto }}-${{ github.run_id }}-${{ github.run_attempt }}-${{ inputs.round }}
 
       - name: Report the result
         id: result
@@ -184,3 +186,74 @@ jobs:
             echo '::error::The package was not built'
             exit 1
           fi
+
+  # Starts the package on a machine that has none of the build's files. The screenshots go into the log.
+  test:
+    needs: build
+    if: needs.build.outputs.built == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 20
+    steps:
+      - name: Download the package
+        uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+
+      - name: Unpack the package
+        shell: pwsh
+        run: |
+          Expand-Archive ladybird-Windows-x64.zip -DestinationPath app
+          $size = (Get-ChildItem app -Recurse -File | Measure-Object Length -Sum).Sum
+          "unpacked size $size"
+          Get-ChildItem app -Recurse -Filter *.exe | Format-Table Length, Name
+
+      - name: Load pages without a window
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = (Get-ChildItem app -Recurse -Filter ladybird.exe | Select-Object -First 1).FullName
+          $failed = $false
+          $pages = [ordered]@{
+            example = 'https://example.com'; wikipedia = 'https://en.wikipedia.org/wiki/Web_browser'
+            github = 'https://github.com/LadybirdBrowser/ladybird'; mdn = 'https://developer.mozilla.org/en-US/'
+          }
+          foreach ($name in $pages.Keys) {
+            $p = Start-Process $exe -ArgumentList '--headless=screenshot','--temporary-profile','--screenshot-delay','10','--screenshot-path',"$PWD\$name.png",$pages[$name] `
+              -PassThru -RedirectStandardOutput out.txt -RedirectStandardError err.txt
+            $null = $p.Handle
+            if (-not $p.WaitForExit(90000)) { "$name did not exit"; taskkill /T /F /PID $p.Id }
+            "RESULT $name exit code $($p.ExitCode) screenshot $(Test-Path "$name.png")"
+            Get-Content out.txt, err.txt -Tail 20
+            if (-not (Test-Path "$name.png")) { $failed = $true }
+          }
+          if ($failed) { throw 'A page has no screenshot' }
+
+      - name: Open the browser window
+        if: ${{ !cancelled() }}
+        shell: pwsh
+        run: |
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+          $exe = (Get-ChildItem app -Recurse -Filter ladybird.exe | Select-Object -First 1).FullName
+          (New-Object -ComObject Shell.Application).MinimizeAll()
+          $p = Start-Process $exe -ArgumentList 'https://ladybird.org' -PassThru -RedirectStandardOutput gout.txt -RedirectStandardError gerr.txt
+          $null = $p.Handle
+          Start-Sleep 25
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $b = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bmp = [System.Drawing.Bitmap]::new($b.Width, $b.Height)
+          [System.Drawing.Graphics]::FromImage($bmp).CopyFromScreen($b.Location, [System.Drawing.Point]::Empty, $b.Size)
+          $bmp.Save("$PWD\window.png")
+          $root = Split-Path $exe
+          Get-Process | Where-Object { $_.Path -like "$root*" } | Format-Table Name, Id, MainWindowTitle
+          $gone = $p.HasExited
+          if ($gone) { "exit code $($p.ExitCode)" } else { taskkill /T /F /PID $p.Id }
+          Get-Content gout.txt, gerr.txt -Tail 40
+          if ($gone) { throw 'The browser closed by itself' }
+
+      - name: Print the screenshots
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          for f in *.png; do
+            echo "BEGIN ${f%.png}"; base64 -w 4000 "$f"; echo "END ${f%.png}"
+          done
