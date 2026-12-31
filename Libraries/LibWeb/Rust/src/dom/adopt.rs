@@ -22,6 +22,7 @@ use super::document_shadow_roots::ShadowRootList;
 use super::element::is_custom;
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
+use super::element_steps::run_adopting_steps;
 use super::hooks;
 use super::mutation_observers::note_observed_types_of_registered_observers;
 use super::node::NodeCell;
@@ -29,16 +30,20 @@ use super::node_class::NODE_CLASS_HAS_ADOPTING_STEPS;
 use super::node_core::DOCUMENT_MAY_HAVE_BLOCKING_WHEEL_EVENT_LISTENER;
 use super::node_core::DOCUMENT_STYLE_HAS_SPELLING_MARKERS;
 use super::node_core::NodeType;
+use super::node_object_hooks;
 use super::node_ref::NodeRef;
 use super::range::move_live_ranges;
 use super::remove::remove;
 use super::rooted_nodes::with_rooted_nodes;
 use super::shadow_root;
 use super::slots::SHADOW_ROOT_KEEP_CUSTOM_ELEMENT_REGISTRY_NULL;
+use super::slots::forget_assigned_slot_change;
 use super::top_layer;
 use super::traversal::move_node_iterators;
 use super::tree::for_each_shadow_including_inclusive_descendant;
 use super::tree_version::tree_joined_another_document;
+use crate::animations::animatable::move_animations_to_document;
+use crate::css::style::environment_changes::note_element_whose_style_may_read_viewport;
 use crate::editing::spelling;
 use crate::html::custom_element_reactions::enqueue_an_adopted_callback_reaction;
 use crate::html::custom_element_registry::CustomElementRegistry;
@@ -51,14 +56,6 @@ use crate::stage::MainThread;
 unsafe extern "C" {
     /// Whether the documents have the same relevant settings object.
     fn web_dom_documents_have_same_relevant_settings_object(a: NonNull<NodeCell>, b: NonNull<NodeCell>) -> bool;
-    /// Moves what the old document and the element keep for each other in C++ to the new node document of the element.
-    fn web_dom_element_did_change_document(
-        element: NonNull<NodeCell>,
-        old_document: NonNull<NodeCell>,
-        document: NonNull<NodeCell>,
-    );
-    /// Runs the adopting steps of the class of the node with the old document.
-    fn web_dom_node_adopted_from(node: NonNull<NodeCell>, old_document: NonNull<NodeCell>);
 }
 
 /// https://dom.spec.whatwg.org/#concept-node-adopt
@@ -116,8 +113,8 @@ fn adopt_from_other_document(
                 };
                 // NB: Removing the sheets detaches them, while the shadow root is still in the document they left.
                 if !keeps_adopted_style_sheets {
-                    if let Some(adopted_style_sheets) = shadow_root.adopted_style_sheets().get() {
-                        hooks::clear_adopted_style_sheets(main_thread, adopted_style_sheets);
+                    if shadow_root.adopted_style_sheets().get().is_some() {
+                        (node_object_hooks::hooks().clear_adopted_style_sheets)(inclusive_descendant.cell());
                     }
                     return;
                 }
@@ -259,13 +256,7 @@ fn adopt_from_other_document(
                 if inclusive_descendant.class_id().steps() & NODE_CLASS_HAS_ADOPTING_STEPS == 0 {
                     return;
                 }
-                // SAFETY: The nodes are live.
-                unsafe {
-                    web_dom_node_adopted_from(
-                        NonNull::from(inclusive_descendant.cell()),
-                        NonNull::from(old_document.cell()),
-                    );
-                }
+                run_adopting_steps(main_thread, inclusive_descendant, old_document);
             });
         }
 
@@ -324,20 +315,16 @@ fn set_document(main_thread: &mut MainThread<'_>, node: NodeRef, document: NodeR
     // https://dom.spec.whatwg.org/#create-a-node
     // NB: A node keeps the realm it was created in when it moves to a document of another realm.
     if preserves_wrapper {
-        hooks::preserve_main_world_wrapper(main_thread, node);
+        (node_object_hooks::hooks().preserve_main_world_wrapper)(node.cell());
     }
 
     node.core().set_document(document.pointer());
 
     if node.is_element() {
-        // SAFETY: The nodes are live.
-        unsafe {
-            web_dom_element_did_change_document(
-                NonNull::from(node.cell()),
-                NonNull::from(old_document.cell()),
-                NonNull::from(document.cell()),
-            );
-        }
+        // NB: The note is settled against the style engine of the document the element is in, and it has left that one.
+        forget_assigned_slot_change(old_document, node);
+        note_element_whose_style_may_read_viewport(main_thread, document, node);
+        move_animations_to_document(node, old_document, document);
 
         // NB: The set of elements with rendered text is the old document's, and the element is not in the new
         //     document's.

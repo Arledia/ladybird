@@ -12,8 +12,14 @@
 //! The element keeps the parts of the tree of a text input in its payload, see html/html_input_element.rs, and the other
 //! parts of these trees in its InputExtras.
 
+use crate::css::css_enums;
 use crate::css::selector::PseudoElementType;
 use crate::css::state_invalidation::invalidate_after_validity_change;
+use crate::css::state_invalidation::record_current_state;
+use crate::css::style::computed_style_read::is_in_display_none_subtree;
+use crate::css::style::input_types::StateFact;
+use crate::css::style::replaced_content::record_replaced_content_input;
+use crate::dom::pre_insert::append;
 use crate::dom::pseudo_element::set_associated_shadow_host_pseudo_element;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::shadow_root::remove_shadow_root;
@@ -21,7 +27,8 @@ use libgc_api::Trace;
 
 use crate::css::property_metadata::property_id;
 use crate::css::style::element_facts::{ELEMENT_FACTS_BOX_KIND, record_element_facts};
-use crate::dom::element::{Element, as_element};
+use crate::dom::dispatch::{ListenerSteps, listen_for_events};
+use crate::dom::element::{Element, as_element, set_inline_style_property};
 use crate::dom::element_core::INPUT_TYPE_STATE_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_CHECKBOX;
 use crate::dom::element_core::INPUT_TYPE_STATE_COLOR;
@@ -38,8 +45,6 @@ use crate::dom::element_core::INPUT_TYPE_STATE_SUBMIT_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_TIME;
 use crate::dom::element_factory;
 use crate::dom::element_factory::CreatedElementName;
-use crate::dom::hooks;
-use crate::dom::hooks::InputStep;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::NodeMember;
 use crate::dom::node_interface::string_replace_all;
@@ -69,8 +74,10 @@ use crate::html::html_input_element::input_payload;
 use crate::html::image_provider::shared_resource_request_is_pending;
 use crate::html::image_provider::shown_image_data;
 use crate::html::input;
+use crate::html::input_activation::show_the_picker_if_applicable;
 use crate::html::input_extras::ensure_input_extras;
 use crate::html::input_extras::input_extras;
+use crate::html::input_interaction::{commit_pending_changes, step_for_user_interaction};
 use crate::html::input_state::INPUT_FACT_DATA_LIST_SUGGESTIONS;
 use crate::html::input_state::INPUT_FACT_HAS_DATE_PICKER;
 use crate::html::input_state::INPUT_FACT_HAS_SELECTABLE_TEXT;
@@ -87,6 +94,7 @@ use crate::html::presentational_hints::attribute;
 use crate::html::presentational_hints::has_attribute;
 use crate::html::text_control::SELECTION_DIRECTION_NONE;
 use crate::html::text_control::SelectionSource;
+use crate::html::text_control::relevant_value;
 use crate::html::text_control::relevant_value_length;
 use crate::html::text_control::relevant_value_was_changed;
 use crate::html::text_control::set_text_node;
@@ -168,11 +176,6 @@ fn set_part(member: &NodeMember, node: Option<NodeRef>) {
 
 fn has_date_picker(input: NodeRef) -> bool {
     facts(type_state(input)) & INPUT_FACT_HAS_DATE_PICKER != 0
-}
-
-fn append(main_thread: &mut MainThread<'_>, parent: NodeRef, child: NodeRef) {
-    let validity = pre_insert(main_thread, child, parent, None, &[child]);
-    debug_assert!(validity == PreInsertValidity::Valid, "the shadow tree takes the node");
 }
 
 fn create_element(main_thread: &mut MainThread<'_>, input: NodeRef, name: CreatedElementName) -> NodeRef {
@@ -373,19 +376,22 @@ fn set_value_text(main_thread: &mut MainThread<'_>, input: NodeRef, value: &ak::
 /// Has `input`, whose value a script just set, show it: its text node, its selection and its shadow tree.
 /// `value_changed` says whether the value changed.
 pub(crate) fn show_value_set_by_script(main_thread: &mut MainThread<'_>, input: NodeRef, value_changed: bool) {
-    if !value_changed {
+    let value = text_control_core(&input).value();
+    // NB: What the user typed can differ from the value that came of it, and does not outlive a value that a script
+    //     sets, even one that is the same as before.
+    if !value_changed && relevant_value(main_thread, input) == value {
         return;
     }
-    // AD-HOC: Changing the value may change which validity pseudo-classes match.
-    invalidate_after_validity_change(main_thread, input);
-
-    let value = text_control_core(&input).value();
     set_value_text(main_thread, input, &value);
+
+    // AD-HOC: Changing the value may change which validity pseudo-classes match.
+    // NB: What the text node holds can make the validity bad input, so this has to come after it is updated.
+    invalidate_after_validity_change(main_thread, input);
 
     // NB: The relevant value is read from the text node — so, this has to come after the text node is updated.
     relevant_value_was_changed(main_thread, input);
 
-    if facts(type_state(input)) & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 {
+    if value_changed && facts(type_state(input)) & INPUT_FACT_HAS_SELECTABLE_TEXT != 0 {
         // NB: The length truncates to the width of the offsets, as it did in C++.
         #[expect(clippy::cast_possible_truncation, reason = "the offsets are 32 bits wide")]
         let length = value.length_in_code_units() as u32;
@@ -452,12 +458,7 @@ pub(crate) fn update_text_input_decorations(main_thread: &mut MainThread<'_>, in
 fn update_text_decorations(main_thread: &mut MainThread<'_>, input: NodeRef, placeholder_update: PlaceholderUpdate) {
     // Whether the placeholder shows is decided by the control's value, which no attribute carries,
     // so `:placeholder-shown` moves with it and the style engine has to be told.
-    hooks::input_step(
-        main_thread,
-        input,
-        InputStep::InvalidateStyleAfterPlaceholderShownChange,
-        false,
-    );
+    record_current_state(main_thread, input, StateFact::PlaceholderShown);
 
     if let Some(button) = shadow_parts(input).and_then(|parts| part(&parts.search_clear_button)) {
         if text_control_core(&input).value.units().is_empty() {
@@ -563,7 +564,7 @@ fn update_text_input_shadow_tree(
         return;
     };
     // The `textfield` appearance is used to hide the stepper buttons.
-    let style = if hooks::input_step(main_thread, input, InputStep::ComputedAppearanceIsTextfield, false) {
+    let style = if computed_appearance_is(main_thread, input, css_enums::appearance::TEXTFIELD) {
         STEPPER_BUTTON_STYLE_WHEN_HIDDEN
     } else {
         STEPPER_BUTTON_STYLE_WHEN_VISIBLE
@@ -669,12 +670,12 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
             "flex: 1; min-width: 0; height: 1lh; overflow: hidden; white-space: pre;",
         );
         append(main_thread, text_container, container);
-        hooks::input_step_with(
+        listen_for_events(
             main_thread,
-            input,
-            InputStep::ListenForDateTimeFieldsMousedown,
-            false,
             container,
+            ak::fly_string!("mousedown"),
+            input,
+            ListenerSteps(date_time_fields::handle_mousedown),
         );
         date_time_fields::create_in(main_thread, input, container);
     }
@@ -744,15 +745,15 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
         append(main_thread, element, stepper_container);
 
         let shadow_parts = ensure_shadow_parts(main_thread, input);
-        for (member, down, d) in [
+        for (member, step, d) in [
             (
                 &shadow_parts.up_button_element,
-                false,
+                ListenerSteps(|main_thread, input, _| step_for_user_interaction(main_thread, input, false, false)),
                 "M7.41,15.41L12,10.83L16.59,15.41L18,14L12,8L6,14L7.41,15.41Z",
             ),
             (
                 &shadow_parts.down_button_element,
-                true,
+                ListenerSteps(|main_thread, input, _| step_for_user_interaction(main_thread, input, true, false)),
                 "M7.41,8.58L12,13.17L16.59,8.58L18,10L12,16L6,10L7.41,8.58Z",
             ),
         ] {
@@ -775,12 +776,13 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
                 ("currentColor", d),
             );
             append(main_thread, stepper_container, button);
-            hooks::input_step_with(
+            listen_for_events(main_thread, button, ak::fly_string!("mousedown"), input, step);
+            listen_for_events(
                 main_thread,
-                input,
-                InputStep::ListenForStepperButtonEvents,
-                down,
                 button,
+                ak::fly_string!("mouseup"),
+                input,
+                ListenerSteps(|main_thread, input, _| commit_pending_changes(main_thread, input)),
             );
         }
     }
@@ -808,13 +810,7 @@ fn create_text_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
             None,
             ("currentColor", d),
         );
-        hooks::input_step_with(
-            main_thread,
-            input,
-            InputStep::ListenForPickerIndicatorClick,
-            false,
-            picker_indicator,
-        );
+        show_the_picker_on_click(main_thread, input, picker_indicator);
     }
 
     update_text_input_shadow_tree(main_thread, input, PlaceholderUpdate::Immediate);
@@ -880,7 +876,7 @@ fn create_color_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
     let parts = ensure_shadow_parts(main_thread, input);
     let color_well = create_element(main_thread, input, CreatedElementName::Div);
     set_part(&parts.color_well_element, Some(color_well));
-    hooks::set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&color));
+    set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&color));
     append(main_thread, swatch_wrapper, color_well);
     associate(main_thread, color_well, PseudoElementType::ColorSwatch);
 }
@@ -888,7 +884,7 @@ fn create_color_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeR
 fn update_color_well_element(main_thread: &mut MainThread<'_>, input: NodeRef) {
     if let Some(color_well) = shadow_parts(input).and_then(|parts| part(&parts.color_well_element)) {
         let value = text_control_core(&input).value();
-        hooks::set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&value));
+        set_inline_style_property(main_thread, color_well, property_id::BACKGROUND_COLOR, Some(&value));
     }
 }
 
@@ -970,7 +966,7 @@ fn update_slider_shadow_tree_elements(main_thread: &mut MainThread<'_>, input: N
     // NB: Only the native slider rounds its track and shows how far the value is along it; a slider with
     //     `appearance: none` leaves both for the author to style. Writing the thumb container's style can update
     //     style, which can change the appearance, so it is read after that write.
-    let is_native = !hooks::input_step(main_thread, input, InputStep::ComputedAppearanceIsNone, false);
+    let is_native = !computed_appearance_is(main_thread, input, css_enums::appearance::NONE);
 
     if let Some(track) = track {
         // NB: A slider with `appearance: none` draws no band for its track, and its track wraps the thumb, so that a
@@ -1033,7 +1029,7 @@ fn update_slider_ticks(main_thread: &mut MainThread<'_>, input: NodeRef) {
     };
 
     let mut positions = Vec::new();
-    let is_native = !hooks::input_step(main_thread, input, InputStep::ComputedAppearanceIsNone, false);
+    let is_native = !computed_appearance_is(main_thread, input, css_enums::appearance::NONE);
     if is_native
         && has_attribute(as_element(main_thread, input), ak::fly_string_raw!("list"))
         && let Some(data_list) = suggestions_source_element(main_thread, input)
@@ -1122,7 +1118,7 @@ fn refresh_data_list_suggestions(main_thread: &mut MainThread<'_>, input: NodeRe
     if supports_data_list_suggestions(main_thread, input) {
         show_data_list_suggestions(main_thread, input);
     } else {
-        close_data_list_suggestions(main_thread, input);
+        close_data_list_suggestions(input);
     }
 }
 
@@ -1183,9 +1179,7 @@ pub(crate) fn update_image_button_alt_text_shadow_tree(main_thread: &mut MainThr
     // Whether an image button renders as its alternative text decides which box it asks for.
     record_element_facts(main_thread, input, ELEMENT_FACTS_BOX_KIND);
 
-    if input.shadow_root().is_none()
-        && !hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false)
-    {
+    if input.shadow_root().is_none() && !installed_style_needs_shadow_tree(main_thread, input) {
         return;
     }
 
@@ -1205,6 +1199,17 @@ pub(crate) fn update_image_button_alt_text_shadow_tree(main_thread: &mut MainThr
     set_text_node_data(main_thread, text, &alternative_text);
 }
 
+/// Shows the picker of `input`, if applicable, on each click on `button`, a node of its shadow tree.
+fn show_the_picker_on_click(main_thread: &mut MainThread<'_>, input: NodeRef, button: NodeRef) {
+    listen_for_events(
+        main_thread,
+        button,
+        ak::fly_string!("click"),
+        input,
+        ListenerSteps(|main_thread, input, _| show_the_picker_if_applicable(main_thread, input)),
+    );
+}
+
 fn create_file_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRef) {
     let shadow_root = create_user_agent_shadow_root(main_thread, input, false);
 
@@ -1222,13 +1227,7 @@ fn create_file_input_shadow_tree(main_thread: &mut MainThread<'_>, input: NodeRe
     );
     set_part(&parts.file_label, Some(label));
 
-    hooks::input_step_with(
-        main_thread,
-        input,
-        InputStep::ListenForPickerIndicatorClick,
-        false,
-        button,
-    );
+    show_the_picker_on_click(main_thread, input, button);
 
     update_file_input_shadow_tree(main_thread, input);
 
@@ -1262,7 +1261,7 @@ fn file_name_for_label(name: ak::Utf16String) -> ak::Utf16String {
 }
 
 /// String replace all with `string` within `parent`.
-fn replace_all_text(main_thread: &mut MainThread<'_>, parent: NodeRef, string: &ak::Utf16String) {
+pub(super) fn replace_all_text(main_thread: &mut MainThread<'_>, parent: NodeRef, string: &ak::Utf16String) {
     let string = BorrowedString::of(string);
     // SAFETY: The list lives for the call.
     unsafe { with_rooted_node_list(|list| string_replace_all(main_thread, parent, string, list)) };
@@ -1294,12 +1293,26 @@ pub(crate) fn update_file_input_shadow_tree(main_thread: &mut MainThread<'_>, in
     };
     replace_all_text(main_thread, label, &label_text);
 
-    hooks::input_step(main_thread, input, InputStep::RecordReplacedContentInput, false);
+    record_replaced_content_input(main_thread, input);
+}
+
+/// Whether the style that `input` installed needs its shadow tree.
+pub(super) fn installed_style_needs_shadow_tree(main_thread: &MainThread<'_>, input: NodeRef) -> bool {
+    as_element(main_thread, input)
+        .installed_style()
+        .is_some_and(|style| !is_in_display_none_subtree(style))
+}
+
+/// Whether the computed value of the appearance property of `input` is `appearance`.
+fn computed_appearance_is(main_thread: &MainThread<'_>, input: NodeRef, appearance: u8) -> bool {
+    as_element(main_thread, input)
+        .installed_style()
+        .is_some_and(|style| style.computed_values().appearance() == appearance)
 }
 
 /// Has the shadow tree of `input` follow its computed properties, which changed.
 pub(crate) fn computed_properties_changed(main_thread: &mut MainThread<'_>, input: NodeRef) {
-    if hooks::input_step(main_thread, input, InputStep::InstalledStyleNeedsShadowTree, false) {
+    if installed_style_needs_shadow_tree(main_thread, input) {
         create_shadow_tree_if_needed(main_thread, input);
     }
     update_shadow_tree(main_thread, input);

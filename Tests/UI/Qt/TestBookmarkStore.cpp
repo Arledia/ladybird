@@ -13,6 +13,8 @@
 #include <LibWebView/BookmarkStore.h>
 #include <LibWebView/FaviconStore.h>
 
+#include <QDir>
+#include <QFile>
 #include <QTemporaryDir>
 
 static URL::URL parse_url(StringView url)
@@ -24,6 +26,16 @@ static Optional<String> bookmark_favicon(WebView::BookmarkStore const& bookmarks
 {
     return bookmarks.find_bookmark_by_url(url).value().bookmark().favicon_hash;
 }
+
+class ChangeCounter final : public WebView::BookmarkStoreObserver {
+public:
+    using BookmarkStoreObserver::BookmarkStoreObserver;
+
+    size_t count { 0 };
+
+private:
+    virtual void bookmarks_changed() override { ++count; }
+};
 
 TEST_CASE(loaded_and_imported_items_get_ids_of_their_own)
 {
@@ -61,12 +73,30 @@ TEST_CASE(loaded_and_imported_items_get_ids_of_their_own)
 
     auto ids_before_import = move(ids);
     auto imported_items = MUST(JsonValue::from_string(items));
-    bookmarks.import_items(imported_items.as_array());
+    EXPECT(bookmarks.import_items(imported_items.as_array()));
     collect_ids(collect_ids, bookmarks.root_items());
     EXPECT_EQ(ids.size(), 11u);
     EXPECT(!ids.contains(String {}));
     for (auto const& id : ids_before_import)
         EXPECT(ids.contains(id));
+
+    // Bookmark All Tabs creates the folder and all of the tabs in one edit, even for repeated URLs.
+    Vector<WebView::BookmarkItem::Bookmark> tabs {
+        { .url = parse_url("https://one.example/"sv), .title = "First"_string, .favicon_hash = {} },
+        { .url = parse_url("https://one.example/"sv), .title = "Second"_string, .favicon_hash = {} },
+    };
+    ChangeCounter changes { bookmarks };
+    auto folder_id = bookmarks.add_folder("Saved Tabs"_string, "a"_string, {}, move(tabs)).release_value();
+    EXPECT_EQ(changes.count, 1u);
+    auto reloaded = WebView::BookmarkStore::create(path, *favicons);
+    ids.clear();
+    collect_ids(collect_ids, reloaded.root_items());
+    EXPECT_EQ(ids.size(), 14u);
+    EXPECT_EQ(reloaded.find_item_by_id("a"sv)->folder().children.last().id, folder_id);
+    auto const& children = reloaded.find_item_by_id(folder_id)->folder().children;
+    VERIFY(children.size() == 2);
+    EXPECT_EQ(children[0].bookmark().title, "First"_string);
+    EXPECT_EQ(children[1].bookmark().title, "Second"_string);
 
     auto serialized_size = bookmarks.serialize_items().serialized().byte_count();
     WebView::BookmarkItem candidate {
@@ -75,7 +105,9 @@ TEST_CASE(loaded_and_imported_items_get_ids_of_their_own)
         .last_modified = UnixDateTime::now(),
         .data = WebView::BookmarkItem::Folder { .title = "Bounded"_string, .children = {} },
     };
-    EXPECT(!bookmarks.try_insert_item(candidate, {}, {}, serialized_size).has_value());
+    bool limit_exceeded = false;
+    EXPECT(!bookmarks.try_insert_item(candidate, {}, {}, serialized_size, &limit_exceeded).has_value());
+    EXPECT(limit_exceeded);
     EXPECT(!bookmarks.find_item_by_id("bounded"sv).has_value());
     EXPECT_EQ(bookmarks.serialize_items().serialized().byte_count(), serialized_size);
     EXPECT(bookmarks.try_insert_item(move(candidate), {}, {}, serialized_size + 256).has_value());
@@ -137,7 +169,7 @@ TEST_CASE(bookmark_favicons_match_all_page_and_redirect_urls)
 
     for (auto const& url : { page, fragment, redirect, bookmark_with_credentials, other_query, other_path })
         bookmarks.add_bookmark(url, {}, {});
-    auto folder = bookmarks.add_folder("Folder"_string);
+    auto folder = bookmarks.add_folder("Folder"_string).release_value();
     bookmarks.add_bookmark(page, {}, {}, folder);
 
     auto icon_url = parse_url("https://www.example.com/page-icon.png"sv);
@@ -227,16 +259,6 @@ static String describe(ReadonlySpan<WebView::BookmarkItem> items)
     return MUST(String::join(' ', descriptions));
 }
 
-class ChangeCounter final : public WebView::BookmarkStoreObserver {
-public:
-    using BookmarkStoreObserver::BookmarkStoreObserver;
-
-    size_t count { 0 };
-
-private:
-    virtual void bookmarks_changed() override { ++count; }
-};
-
 TEST_CASE(moving_several_items_keeps_the_given_order_and_notifies_once)
 {
     QTemporaryDir directory;
@@ -256,6 +278,42 @@ TEST_CASE(moving_several_items_keeps_the_given_order_and_notifies_once)
 
     auto reloaded = WebView::BookmarkStore::create(qPrintable(directory.filePath("Bookmarks.json")), *favicons);
     EXPECT_EQ(describe(reloaded.root_items()), "outer(b c e inner()) a d f"sv);
+
+    // Replacing the file with a directory makes the atomic write fail on every platform.
+    auto path = directory.filePath("Bookmarks.json");
+    VERIFY(QFile::remove(path));
+    VERIFY(QDir().mkdir(path));
+    Vector<WebView::BookmarkItem::Bookmark> tabs {
+        { .url = parse_url("https://one.example/"sv), .title = {}, .favicon_hash = {} },
+        { .url = parse_url("https://two.example/"sv), .title = {}, .favicon_hash = {} },
+    };
+    EXPECT(!bookmarks.add_folder("Saved Tabs"_string, "outer"_string, {}, move(tabs)).has_value());
+    EXPECT(!bookmarks.import_items(bookmarks.serialize_items().as_array()));
+    EXPECT(!bookmarks.add_folder("Unsaved"_string).has_value());
+    EXPECT(!bookmarks.edit_bookmark("a"sv, parse_url("https://changed.example/"sv), "Unsaved"_string, {}));
+    EXPECT(!bookmarks.move_item("a"_string, {}, 0));
+    EXPECT(!bookmarks.remove_item("a"_string));
+    auto favicon = favicons->add_favicon(MUST(ByteBuffer::copy("new icon"sv.bytes()))).release_value();
+    bookmarks.update_favicon(parse_url("https://a.example/"sv), favicon, {}, {});
+    EXPECT_EQ(describe(bookmarks.root_items()), "outer(b c e inner()) a d f"sv);
+    EXPECT(!bookmarks.find_item_by_id("a"sv)->bookmark().title.has_value());
+    EXPECT(!bookmarks.find_item_by_id("a"sv)->bookmark().favicon_hash.has_value());
+    EXPECT_EQ(changes.count, 2u);
+
+    auto unreadable = WebView::BookmarkStore::create(qPrintable(path), *favicons);
+    EXPECT(!unreadable.add_folder("Unsaved"_string).has_value());
+    EXPECT(unreadable.root_items().is_empty());
+
+    auto malformed_path = directory.filePath("MalformedBookmarks.json");
+    QByteArray malformed_contents = R"({"version":2,"items":{}})";
+    QFile malformed_file { malformed_path };
+    VERIFY(malformed_file.open(QIODevice::WriteOnly));
+    VERIFY(malformed_file.write(malformed_contents) == malformed_contents.size());
+    malformed_file.close();
+    auto malformed = WebView::BookmarkStore::create(qPrintable(malformed_path), *favicons);
+    EXPECT(!malformed.add_folder("Unsaved"_string).has_value());
+    VERIFY(malformed_file.open(QIODevice::ReadOnly));
+    EXPECT(malformed_file.readAll() == malformed_contents);
 }
 
 TEST_CASE(moving_a_folder_along_with_items_in_it_keeps_them_in_it)
@@ -324,6 +382,10 @@ TEST_CASE(removing_several_items_notifies_once)
     auto favicons = WebView::FaviconStore::create();
     auto bookmarks = create_store_with_nested_folders(directory, *favicons);
     ChangeCounter changes { bookmarks };
+
+    EXPECT(!bookmarks.remove_item("b"_string, 0));
+    EXPECT_EQ(describe(bookmarks.root_items()), "a outer(b inner(d) c) e f"sv);
+    EXPECT_EQ(changes.count, 0u);
 
     bookmarks.remove_items(Array { "a"_string, "inner"_string, "d"_string, "f"_string });
     EXPECT_EQ(describe(bookmarks.root_items()), "outer(b c) e"sv);

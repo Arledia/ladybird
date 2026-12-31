@@ -13,6 +13,10 @@
 
 //! https://dom.spec.whatwg.org/#interface-document
 
+use crate::animations::animated_style_updates::flush_throttled_animation_style_update;
+use crate::animations::animated_style_updates::flush_throttled_animation_style_update_for_node;
+use crate::animations::animated_style_updates::needs_animated_style_update;
+use crate::css::style::non_author_sheets::document_origin_changed;
 use crate::dom::entry_node::EntryNode;
 use crate::html::offset_parent::flat_tree_parent_element;
 use core::ffi::c_void;
@@ -26,6 +30,7 @@ use liburl_rust::origin::{OpaqueOriginKind, Origin};
 use liburl_rust::url::{ExcludeFragment, UrlInput, UrlRef};
 use liburl_rust::{FfiOrigin, RustUrl, Url};
 use libweb_html_tokenizer::code_units::RustFfiHtmlUtf16View;
+use libwebcommon_rust::high_resolution_time::clocks::unsafe_shared_current_time;
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 use smallvec::SmallVec;
 
@@ -35,6 +40,7 @@ use super::bindings::main_thread_and_node;
 use super::clone::CloneError;
 use super::clone::Cloning;
 use super::clone::clone_a_node;
+use super::content_blocker;
 use super::cssom_view::document_element;
 use super::cssom_view::forced_read;
 use super::cssom_view::layout_node;
@@ -54,13 +60,12 @@ use super::list_item_renumbering::pending_tree_build_may_reconcile_stale_list_ab
 use super::list_item_renumbering::process_pending_list_item_renumbers;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
-use super::node_core::DOCUMENT_IS_HTML_DOCUMENT;
 use super::node_core::DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED;
 use super::node_core::DocumentLoadingFlag;
 use super::node_core::ParserStartHold;
 use super::node_objects::DocumentObject;
-use super::node_ref::NodeRef;
 use super::node_ref::RawNodeRef;
+use super::node_ref::{NodeRef, RawNullableNodeRef};
 use super::pre_insert::PreInsertValidity;
 use super::qualified_name::ValidationContext;
 use super::qualified_name::is_valid_element_local_name;
@@ -78,16 +83,25 @@ use crate::css::css_pixels::CssPixelPoint;
 use crate::css::element_states::link_href;
 use crate::css::scroll_state::snapshot_post_layout_state;
 use crate::css::style::arrival_walk::has_pending_list_box_updates;
-use crate::css::style::bridge::FfiStateFact;
+use crate::css::style::document_style::begin_style_stabilization_epoch;
+use crate::css::style::document_style::end_style_stabilization_epoch;
+use crate::css::style::document_style::has_dirty_style_attributes;
+use crate::css::style::document_style::synchronize_dirty_style_attributes;
 use crate::css::style::dom_inputs::record_element_state_changed;
 use crate::css::style::engine_calls::has_size_containers_needing_evaluation_after_layout;
 use crate::css::style::engine_calls::may_have_styles_decided_by_size_containers;
 use crate::css::style::engine_calls::pending_layout_may_change_styles;
-use crate::css::style::engine_calls::style_engine_has_pending_transaction;
+use crate::css::style::input_types::StateFact;
+use crate::css::style::presentational_hints::republish_presentational_hints;
 use crate::css::style::scope_sheets::layout_node_arena_host;
 use crate::css::style::sheet_input::host_of;
 use crate::css::style::style_computer::style_engine_begin_style_record_view_epoch;
 use crate::css::style::style_computer::style_engine_end_style_record_view_epoch;
+use crate::css::style::style_update::can_keep_style_for_geometry_read;
+use crate::css::style::style_update::drain_flown_style_update;
+use crate::css::style::style_update::update_style;
+use crate::css::style::transaction;
+use crate::dom::range::RangeCell;
 use crate::domurl;
 use crate::encoding_detection::get_an_encoding;
 use crate::html::body::body_element;
@@ -97,7 +111,6 @@ use crate::html::document_lifecycle::web_html_run_function;
 use crate::html::event_loop::task::TaskSource;
 use crate::html::event_loop::task::queue_a_global_task;
 use crate::html::form_owner;
-use crate::html::html_image_element::republish_presentational_hints;
 use crate::html::navigable::LocalNavigableRef;
 use crate::html::navigable::NavigableRef;
 use crate::html::navigable::RawNullableNavigableRef;
@@ -130,6 +143,7 @@ use crate::namespace;
 use crate::painting::ffi::render_state_has_paintable_row;
 use crate::render_state::BegunRead;
 use crate::render_state::DocumentHost;
+use crate::selection::core::selection_range_of;
 use crate::stage::MainThread;
 use crate::stage::OnMainThread;
 use crate::svg::referrers;
@@ -138,14 +152,15 @@ use crate::svg::svg_element;
 unsafe extern "C" {
     /// Has the cookie version of `document` follow its URL, which changed from `old_url` to `new_url`.
     fn web_dom_document_url_changed(document: RawNodeRef, old_url: &RustUrl, new_url: &RustUrl);
-    /// Has the style of `document` follow its origin, which changed.
-    fn web_dom_document_origin_changed(document: RawNodeRef);
+    fn web_dom_document_create(
+        associated_document: RawNodeRef,
+        class_id: NodeClassId,
+        url: &RustUrl,
+    ) -> RawNullableNodeRef;
     fn web_dom_document_is_temporary_for_fragment_parsing(document: NonNull<NodeCell>) -> bool;
-    fn web_dom_document_shared_element_data_cache(document: NonNull<NodeCell>) -> *mut core::ffi::c_void;
     fn web_dom_document_layout_state(document: RawNodeRef, state: &mut DocumentLayoutState);
     fn web_dom_document_pending_work(document: RawNodeRef, work: &mut DocumentPendingWork);
     fn web_dom_document_layout_step(document: RawNodeRef, step: DocumentLayoutStep) -> bool;
-    fn web_dom_document_flush_throttled_animation_style_update_for_node(document: RawNodeRef, node: RawNodeRef);
     fn web_dom_document_node_navigable_changed(
         document: RawNodeRef,
         previous_navigable: RawNullableNavigableRef,
@@ -153,20 +168,34 @@ unsafe extern "C" {
     );
     /// Returns a Platform::Timer that releases the held parser start of `document`, or null in test mode.
     fn web_dom_document_start_parser_start_hold_cap(document: RawNodeRef) -> Option<NonNull<c_void>>;
-    fn web_dom_document_current_high_resolution_time(document: RawNodeRef) -> f64;
+    fn web_dom_document_relative_high_resolution_time(document: RawNodeRef, time: f64) -> f64;
     fn web_dom_document_request_rendering_update(document: RawNodeRef);
+    fn web_dom_document_device_pixels_per_css_pixel_for_style(document: RawNodeRef) -> f64;
+}
+
+/// The device pixels per CSS pixel that the style of `document` resolves against, which for an SVG image are those of
+/// the page that shows it.
+pub(crate) fn device_pixels_per_css_pixel_for_style(document: NodeRef) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_device_pixels_per_css_pixel_for_style(document) }
 }
 
 /// https://www.w3.org/TR/hr-time-3/#dfn-current-high-resolution-time
 pub(crate) fn current_high_resolution_time(document: NodeRef) -> f64 {
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_current_high_resolution_time(document) }
+    relative_high_resolution_time(document, unsafe_shared_current_time())
 }
 
-/// The initial attribute lists a document keeps for its elements to share.
-pub(crate) fn shared_element_data_cache(document: NodeRef) -> *mut core::ffi::c_void {
-    // SAFETY: The document is live. The caller must not keep the pointer across script or an event loop turn.
-    unsafe { web_dom_document_shared_element_data_cache(document.cell().into()) }
+/// https://w3c.github.io/hr-time/#dfn-relative-high-resolution-time
+pub(crate) fn relative_high_resolution_time(document: NodeRef, time: f64) -> f64 {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_relative_high_resolution_time(document, time) }
+}
+
+/// Lets the event loop observe intersections in the layout in flight of `document`, if any, ahead of what asks about
+/// its boxes, which takes a frame in flight in.
+pub(crate) fn observe_intersections_in_layout_in_flight_of(document: NodeRef) {
+    // SAFETY: The document is live.
+    unsafe { web_dom_document_layout_step(document, DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight) };
 }
 
 pub(crate) fn is_temporary_document_for_fragment_parsing(document: NodeRef) -> bool {
@@ -314,7 +343,7 @@ pub(crate) fn create_element(
     }
 
     // 2. If this is an HTML document, then set localName to localName in ASCII lowercase.
-    let is_html_document = this.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0;
+    let is_html_document = this.document_core().is_html_document();
     // NB: The parts of a qualified name are interned strings.
     let local_name = match is_html_document {
         true => {
@@ -437,7 +466,7 @@ pub(crate) fn import_node(
     //    fallbackRegistry set to registry.
     let mut cloning = Cloning {
         exception,
-        fallback_registry: registry.into(),
+        fallback_registry: registry,
         document: this,
     };
     clone_a_node(
@@ -552,6 +581,13 @@ pub(crate) fn serialized_document_url(document: NodeRef) -> ak::Utf16String {
     ak::Utf16String::from_ascii(document.document_core().url.get().as_str().as_bytes())
 }
 
+/// The range of the selection of `document`, or null.
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_dom_document_selection_range(document: EntryNode<'_>) -> *mut RangeCell {
+    let (_, document) = document.enter();
+    selection_range_of(document).map_or(core::ptr::null_mut(), NonNull::as_ptr)
+}
+
 /// The URL of `document`, lent until the document changes it.
 /// https://dom.spec.whatwg.org/#concept-document-url
 #[unsafe(no_mangle)]
@@ -560,11 +596,23 @@ pub extern "C" fn rust_dom_document_url(document: EntryNode<'_>) -> RustUrl {
     RustUrl::from_url(&document.document_core().url.get())
 }
 
+/// A new document of the class `class_id`, whose URL is `url`, with the page and the relevant global object of
+/// `associated_document`.
+pub(crate) fn create_document(
+    _: &mut MainThread<'_>,
+    associated_document: NodeRef,
+    class_id: NodeClassId,
+    url: &Url,
+) -> NodeRef {
+    // SAFETY: The associated document is live, and the URL is lent for the call.
+    let document = unsafe { web_dom_document_create(associated_document, class_id, &RustUrl::from_url(url)) };
+    Option::from(document).expect("a document was made")
+}
+
 /// https://dom.spec.whatwg.org/#concept-document-origin
 pub(crate) fn set_document_origin(_: &mut MainThread<'_>, document: NodeRef, origin: Rc<Origin>) {
     document.document_core().origin.set(origin);
-    // SAFETY: The document is live.
-    unsafe { web_dom_document_origin_changed(document) };
+    document_origin_changed(document);
 }
 
 /// https://dom.spec.whatwg.org/#concept-document-origin
@@ -667,6 +715,11 @@ pub(crate) fn set_the_url(main_thread: &mut MainThread<'_>, document: NodeRef, u
             &RustUrl::from_url(&new_document_url),
         );
     };
+    if content_blocker::has_cosmetic_rules() && old_document_url.serialized_host() != new_document_url.serialized_host()
+    {
+        content_blocker::forget_style_sheet(document);
+        document_origin_changed(document);
+    }
 
     // 2. Respond to base URL changes given document.
     respond_to_base_url_changes(main_thread, document, &old_document_url, &old_base_url);
@@ -775,7 +828,7 @@ fn record_changed_local_links(
         };
         let is_local_link = is_local_link(new_target_url.as_ref(), new_document_url);
         if was_local_link != is_local_link {
-            record_element_state_changed(node, FfiStateFact::LocalLink, is_local_link);
+            record_element_state_changed(node, StateFact::LocalLink, is_local_link);
         }
     }
 }
@@ -811,15 +864,6 @@ pub unsafe extern "C" fn rust_dom_document_about_base_url(
     // SAFETY: Guaranteed by the caller.
     unsafe { on_url(result, &RustUrl::from_url(&url)) };
     true
-}
-
-/// Sets the base URL override of `document` to `url`, which lives for the call.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_set_base_url_override(document: EntryNode<'_>, url: &RustUrl) {
-    let (_, document) = document.enter();
-    // SAFETY: The caller lends the URL for the call.
-    let url = unsafe { url.to_url() };
-    document.document_core().base_url_override.set(Some(Rc::new(url)));
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#cookie-averse-document-object
@@ -1070,9 +1114,7 @@ fn is_render_blocked(document: NodeRef) -> bool {
     //       Other browsers are willing to wait longer, but let's start with 30 seconds.
     const MAX_TIME_TO_BLOCK_RENDERING_IN_MS: f64 = 30000.0;
 
-    // SAFETY: The document is live.
-    let now = unsafe { web_dom_document_current_high_resolution_time(document) };
-    if now > MAX_TIME_TO_BLOCK_RENDERING_IN_MS {
+    if current_high_resolution_time(document) > MAX_TIME_TO_BLOCK_RENDERING_IN_MS {
         return false;
     }
 
@@ -1196,23 +1238,23 @@ pub extern "C" fn rust_dom_document_set_node_navigable(document: EntryNode<'_>, 
     let (main_thread, document) = document.enter();
     let navigable = Option::<NavigableRef>::from(navigable).and_then(NavigableRef::as_local);
     let previous_navigable = node_navigable(document);
-    if previous_navigable == navigable {
-        return;
+    if previous_navigable != navigable {
+        let core = document.document_core();
+        core.node_navigable().set(&main_thread, navigable);
+        if navigable.is_some() {
+            core.navigable_awaiting_activation().set(&main_thread, None);
+        }
+        invalidate_full_activity();
+        // SAFETY: The document and the navigables are live.
+        unsafe {
+            web_dom_document_node_navigable_changed(
+                document,
+                previous_navigable.map(|navigable| *navigable).into(),
+                navigable.map(|navigable| *navigable).into(),
+            );
+        };
     }
-    let core = document.document_core();
-    core.node_navigable().set(&main_thread, navigable);
-    if navigable.is_some() {
-        core.navigable_awaiting_activation().set(&main_thread, None);
-    }
-    invalidate_full_activity();
-    // SAFETY: The document and the navigables are live.
-    unsafe {
-        web_dom_document_node_navigable_changed(
-            document,
-            previous_navigable.map(|navigable| *navigable).into(),
-            navigable.map(|navigable| *navigable).into(),
-        );
-    };
+    content_blocker::refresh_removals(document);
 }
 
 /// https://html.spec.whatwg.org/multipage/document-sequences.html#ancestor-navigables
@@ -1560,25 +1602,15 @@ impl UpdateLayoutReason {
 pub struct DocumentLayoutState {
     /// Whether the document reads its layout as a frame in flight left it.
     pub reads_layout_as_it_flew: bool,
-    /// Whether a style update computed off the main thread isn't applied yet.
-    pub has_flown_style_update: bool,
     pub has_layout_node_arena: bool,
 }
 
-/// The work that waits for the next style or layout update of a document, and what that work may affect.
+/// The scroll containers that wait to be re-snapped after the next layout update of a document.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
 pub struct DocumentPendingWork {
-    pub has_completed_style_update: bool,
-    /// Whether elements have style or SVG presentation attributes that are not synchronized yet.
-    pub has_dirty_style_attributes: bool,
-    /// Whether the style engine is still to submit input that the host recorded for it.
-    pub has_recorded_style_input: bool,
-    pub needs_media_rule_evaluation: bool,
-    pub needs_animated_style_update: bool,
     pub needs_scroll_container_resnap: bool,
     pub may_have_scroll_snap_areas: bool,
-    pub css_transitions_may_observe_style_changes: bool,
 }
 
 /// A step of bringing the style or layout of a document up to date.
@@ -1586,21 +1618,14 @@ pub struct DocumentPendingWork {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentLayoutStep {
     ObserveIntersectionsInLayoutInFlight,
-    DrainFlownStyleUpdate,
     NoteStyleReadBetweenRenderingUpdates,
-    FlushThrottledAnimationStyleUpdate,
-    SynchronizeDirtyStyleAttributes,
-    UpdateStyle,
-    /// Answers whether the pending style input may move layout.
-    PendingStyleMayAffectLayoutGeometry,
-    DeferPendingStyleForGeometryRead,
-    /// Answers whether a style update would do nothing.
-    CanKeepStyleForGeometryRead,
-    BeginStyleStabilizationEpoch,
-    EndStyleStabilizationEpoch,
+    PrepareElementsForStyleComputation,
+    DidDrainStyleUpdateBesideRenderingUpdate,
+    /// Answers whether a read of an element's style wanted any, which may be there by now.
+    RequestFontFacesWantedByStyleRead,
     RequestWantedFontFaces,
-    /// Answers whether an image or a font face that the last layout update went without may be there by now.
-    TakeOwedImageOrFontFace,
+    /// Answers whether a font face that the last layout update went without may be there by now.
+    TakeRequestedFontFace,
     HandSvgRootNaturalSizeToContainer,
     ReSnapScrollContainers,
     FlushPendingDomMutations,
@@ -1621,13 +1646,13 @@ fn pending_work(document: NodeRef) -> DocumentPendingWork {
 }
 
 /// Can allocate. Runs no script.
-fn layout_step(_: &mut MainThread<'_>, document: NodeRef, step: DocumentLayoutStep) -> bool {
+pub(crate) fn layout_step(_: &mut MainThread<'_>, document: NodeRef, step: DocumentLayoutStep) -> bool {
     // SAFETY: The document is live, and the call is made on the main thread.
     unsafe { web_dom_document_layout_step(document, step) }
 }
 
 /// The read of the render state of `document` that a layout read holds, and the host it reads.
-fn begin_layout_read(document: NodeRef) -> (&'static DocumentHost, &'static BegunRead) {
+pub(crate) fn begin_layout_read(document: NodeRef) -> (&'static DocumentHost, &'static BegunRead) {
     let host = host_of(document);
     (host, host.begun_read_of_script_call(forced_read()))
 }
@@ -1648,7 +1673,10 @@ fn layout_is_up_to_date_in(document: NodeRef, state: &DocumentLayoutState) -> bo
     }
     // Style that flew is pending until a read of the document drains it: a read of a document it embeds asks here, and
     // lays the document out to drain it. Without an arena there is no layout root either, so there is a tree to build.
-    if state.has_flown_style_update || !state.has_layout_node_arena || has_pending_top_layer_changes(document) {
+    if document.document_core().has_flown_style_update()
+        || !state.has_layout_node_arena
+        || has_pending_top_layer_changes(document)
+    {
         return false;
     }
     layout_of_host_is_up_to_date(host_of(document))
@@ -1678,7 +1706,7 @@ pub(crate) fn known_layout_staleness(document: NodeRef) -> KnownLayoutStaleness 
     if !is_active(document) || state.reads_layout_as_it_flew {
         return KnownLayoutStaleness::NoneKnown;
     }
-    if state.has_flown_style_update {
+    if document.document_core().has_flown_style_update() {
         return KnownLayoutStaleness::FlownStyleUpdate;
     }
     if !state.has_layout_node_arena {
@@ -1845,27 +1873,22 @@ impl GeometryReadConcerns {
     }
 }
 
-/// Whether style input of `document` is pending that no style update has taken in yet.
-fn has_pending_style_transaction(
-    state: &DocumentLayoutState,
-    work: &DocumentPendingWork,
-    host: &DocumentHost,
-    read: &BegunRead,
-) -> bool {
-    work.has_recorded_style_input || state.has_flown_style_update || style_engine_has_pending_transaction(host, read)
-}
-
 /// The work `document` has pending, without that of the documents that embed it.
-fn pending_work_concerns(document: NodeRef, work: &DocumentPendingWork) -> GeometryReadConcerns {
+fn pending_work_concerns(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    work: &DocumentPendingWork,
+) -> GeometryReadConcerns {
     use GeometryReadConcern as Concern;
+    let core = document.document_core();
     let (host, read) = begin_layout_read(document);
     let state = layout_state(document);
     let mut concerns = GeometryReadConcerns::default();
-    concerns.note(!work.has_completed_style_update, Concern::FirstStyleUpdate);
+    concerns.note(!core.has_completed_style_update(), Concern::FirstStyleUpdate);
     concerns.note(state.reads_layout_as_it_flew, Concern::ReadsLayoutAsItFlew);
     // OPTIMIZATION: Once layout is stale, only the cases the host knows about need distinct concerns.
     //               All other reasons the render state could give us count as layout work.
-    if state.has_flown_style_update {
+    if core.has_flown_style_update() {
         concerns.note(true, Concern::FlownStyleUpdate);
     } else if !layout_is_up_to_date_in(document, &state) {
         concerns.note(
@@ -1879,13 +1902,13 @@ fn pending_work_concerns(document: NodeRef, work: &DocumentPendingWork) -> Geome
             },
         );
     }
-    concerns.note(work.has_dirty_style_attributes, Concern::DirtyStyleAttributes);
     concerns.note(
-        has_pending_style_transaction(&state, work, host, read),
-        Concern::StyleTransaction,
+        has_dirty_style_attributes(main_thread, document),
+        Concern::DirtyStyleAttributes,
     );
-    concerns.note(work.needs_media_rule_evaluation, Concern::MediaRuleEvaluation);
-    concerns.note(work.needs_animated_style_update, Concern::AnimatedStyleUpdate);
+    concerns.note(transaction::has_pending(document, read), Concern::StyleTransaction);
+    concerns.note(core.needs_media_rule_evaluation(), Concern::MediaRuleEvaluation);
+    concerns.note(needs_animated_style_update(document), Concern::AnimatedStyleUpdate);
     concerns.note(has_pending_list_box_updates(host), Concern::ListBoxUpdate);
     concerns.note(
         has_size_containers_needing_evaluation_after_layout(host, read),
@@ -1905,9 +1928,9 @@ fn pending_work_concerns(document: NodeRef, work: &DocumentPendingWork) -> Geome
 }
 
 /// Everything that may stop a geometry read of `document` from answering without the pending work.
-fn geometry_read_concerns(main_thread: &MainThread<'_>, document: NodeRef) -> GeometryReadConcerns {
+fn geometry_read_concerns(main_thread: &mut MainThread<'_>, document: NodeRef) -> GeometryReadConcerns {
     let work = pending_work(document);
-    let mut concerns = pending_work_concerns(document, &work);
+    let mut concerns = pending_work_concerns(main_thread, document, &work);
     // OPTIMIZATION: Where the concerns so far stop every path already, the rest adds nothing.
     if concerns.stop_every_read() {
         return concerns;
@@ -1919,7 +1942,7 @@ fn geometry_read_concerns(main_thread: &MainThread<'_>, document: NodeRef) -> Ge
         .map(NodeRef::document)
         .filter(|&embedding_document| embedding_document != embedded_document)
     {
-        if pending_work_concerns(embedding_document, &pending_work(embedding_document))
+        if pending_work_concerns(main_thread, embedding_document, &pending_work(embedding_document))
             .stop_read(GeometryReadPath::EmbedReadDocument)
         {
             concerns.note(true, GeometryReadConcern::EmbeddingDocument);
@@ -1942,7 +1965,7 @@ fn geometry_read_concerns(main_thread: &MainThread<'_>, document: NodeRef) -> Ge
     let (host, read) = begin_layout_read(document);
     let document_element = document_element(document);
     concerns.note(
-        work.css_transitions_may_observe_style_changes,
+        host.engine_memo().css_transitions_may_observe_style_changes.get(),
         GeometryReadConcern::TransitionsMayObserveStyleChanges,
     );
     concerns.note(
@@ -1986,31 +2009,18 @@ fn settle_geometry_read_by_deferring_pending_style(
     if concerns.stop_read(GeometryReadPath::DeferPendingStyle) {
         return false;
     }
-    layout_step(
-        main_thread,
-        document,
-        DocumentLayoutStep::SynchronizeDirtyStyleAttributes,
-    );
+    synchronize_dirty_style_attributes(main_thread, document);
     // NB: Asking gives the nodes waiting to arrive their identities, whose layout tree update marks can make the layout
     //     stale that was up to date above. An element that holds a mark no build answers, as a child of a shadow host
     //     outside the flat tree does, did not pass the mark of a new child on when the child connected.
-    if layout_step(
-        main_thread,
-        document,
-        DocumentLayoutStep::PendingStyleMayAffectLayoutGeometry,
-    ) || !layout_is_up_to_date(document)
-    {
+    let (_, read) = begin_layout_read(document);
+    if transaction::pending_may_affect_layout_geometry(main_thread, document, read) || !layout_is_up_to_date(document) {
         return false;
     }
     // A later inline transition declaration still needs the pending style as its before-change style, even though this
     // geometry read can reuse the current layout.
-    let (host, read) = begin_layout_read(document);
-    if has_pending_style_transaction(&layout_state(document), &pending_work(document), host, read) {
-        layout_step(
-            main_thread,
-            document,
-            DocumentLayoutStep::DeferPendingStyleForGeometryRead,
-        );
+    if transaction::has_pending(document, read) {
+        transaction::defer_pending_for_geometry_read(main_thread, document, read);
     }
     true
 }
@@ -2037,12 +2047,6 @@ fn relayout_position_options_after_scroll(document: NodeRef) {
     }
 }
 
-/// Catches up with the animations whose style a throttled update skipped that `node` and its subtree show.
-fn flush_throttled_animation_style_update_for_node(_: &mut MainThread<'_>, document: NodeRef, node: NodeRef) {
-    // SAFETY: The document and the node are live.
-    unsafe { web_dom_document_flush_throttled_animation_style_update_for_node(document, node) };
-}
-
 fn layout_for_geometry_read(main_thread: &mut MainThread<'_>, element: NodeRef) -> LayoutForGeometryRead {
     use DocumentLayoutStep as Step;
     let document = element.document();
@@ -2052,7 +2056,7 @@ fn layout_for_geometry_read(main_thread: &mut MainThread<'_>, element: NodeRef) 
         return LayoutForGeometryRead::UpToDate;
     }
     layout_step(main_thread, document, Step::NoteStyleReadBetweenRenderingUpdates);
-    flush_throttled_animation_style_update_for_node(main_thread, document, element);
+    flush_throttled_animation_style_update_for_node(main_thread, element);
     relayout_position_options_after_scroll(document);
     let concerns = geometry_read_concerns(main_thread, document);
     if !concerns.stop_read(GeometryReadPath::TakeUpToDateLayout)
@@ -2068,13 +2072,13 @@ fn layout_for_geometry_read(main_thread: &mut MainThread<'_>, element: NodeRef) 
     //               we can use the concerns we just collected instead of walking the embedding chain again.
     if concerns.are_only(GeometryReadConcern::LayoutWork)
         && !has_pending_list_item_renumbers(document)
-        && layout_step(main_thread, document, Step::CanKeepStyleForGeometryRead)
+        && can_keep_style_for_geometry_read(main_thread, document, begin_layout_read(document).1)
     {
         return LayoutForGeometryRead::Pending;
     }
 
     // NB: The pending style may move layout or not. The style update tells which.
-    layout_step(main_thread, document, Step::UpdateStyle);
+    update_style(main_thread, document);
     process_pending_list_item_renumbers(main_thread, document, begin_layout_read(document).1);
     let concerns = geometry_read_concerns(main_thread, document);
     // NB: A style update that leaves no layout work can still change what a layout update does after it, such as a
@@ -2263,11 +2267,11 @@ fn bring_layout_up_to_date_for_node(main_thread: &mut MainThread<'_>, node: Node
 
     // NB: Whether the read finds style or layout pending is asked behind the style update that flew, which lands
     //     for the read.
-    layout_step(main_thread, document, Step::DrainFlownStyleUpdate);
+    drain_flown_style_update(main_thread, document, begin_layout_read(document).1);
 
     if reason != UpdateLayoutReason::HTMLEventLoopRenderingUpdate {
         layout_step(main_thread, document, Step::NoteStyleReadBetweenRenderingUpdates);
-        flush_throttled_animation_style_update_for_node(main_thread, document, node);
+        flush_throttled_animation_style_update_for_node(main_thread, node);
     }
 
     // Nothing is waiting anywhere, so committed layout already answers the read and the pipeline
@@ -2385,7 +2389,7 @@ fn update_layout_sampling(
         document,
         DocumentLayoutStep::ObserveIntersectionsInLayoutInFlight,
     );
-    layout_step(main_thread, document, DocumentLayoutStep::DrainFlownStyleUpdate);
+    drain_flown_style_update(main_thread, document, begin_layout_read(document).1);
 
     // An image box that owns its image's provider is handed it once the layout update that built the box is over, and
     // the update lays it out without an image. If the image was already there, the box lays out again with it before
@@ -2394,7 +2398,9 @@ fn update_layout_sampling(
     // update reached before can leave one behind again, so this settles.
     let update_style_and_layout = |main_thread: &mut MainThread<'_>| {
         update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
-        while layout_step(main_thread, document, DocumentLayoutStep::TakeOwedImageOrFontFace) {
+        while document.document_core().owed_image_arrived.take()
+            || layout_step(main_thread, document, DocumentLayoutStep::TakeRequestedFontFace)
+        {
             update_style_and_layout_once(main_thread, document, reason, animation_sampling_scope);
         }
     };
@@ -2429,13 +2435,13 @@ fn update_style_and_layout_once(
         && reason != UpdateLayoutReason::ChildDocumentStyleUpdate
         && animation_sampling_scope == ThrottledAnimationSamplingScope::Document
     {
-        layout_step(main_thread, document, Step::FlushThrottledAnimationStyleUpdate);
+        flush_throttled_animation_style_update(main_thread, document);
     }
 
     // The stabilization epoch defers microtask checkpoints. It ends after the re-snap below, so that a checkpoint that
     // a re-snap's scroll reaches doesn't run script while the update is still going, which could leave its caller
     // reading layout that the script made stale.
-    layout_step(main_thread, document, Step::BeginStyleStabilizationEpoch);
+    begin_style_stabilization_epoch(document);
 
     let host = layout_node_arena_host(document, true).expect("the document makes its layout arena");
 
@@ -2444,7 +2450,7 @@ fn update_style_and_layout_once(
     style_engine_begin_style_record_view_epoch(host);
 
     run_layout_update(
-        &main_thread.with_host(host),
+        &mut main_thread.with_host(host),
         host,
         begin_layout_read(document).1,
         &FfiLayoutUpdateInputs {
@@ -2465,7 +2471,7 @@ fn update_style_and_layout_once(
         layout_step(main_thread, document, Step::ReSnapScrollContainers);
     }
     layout_step(main_thread, document, Step::FlushPendingDomMutations);
-    layout_step(main_thread, document, Step::EndStyleStabilizationEpoch);
+    end_style_stabilization_epoch(document);
 }
 
 /// Brings the layout of `document` up to date for a read of its font face set, unless a layout update that is running

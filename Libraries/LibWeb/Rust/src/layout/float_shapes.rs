@@ -212,7 +212,7 @@ pub(crate) fn float_shape(
         StyleValueData::BasicShape { shape } => (Some(&**shape), keyword::MARGIN_BOX),
         // https://drafts.csswg.org/css-shapes-1/#shapes-from-image
         // FIXME: Shapes from other images.
-        StyleValueData::LinearGradient(_) => {
+        StyleValueData::LinearGradient(_) | StyleValueData::ColorImage { .. } => {
             linear_gradient = Some(shape_outside);
             (None, keyword::MARGIN_BOX)
         }
@@ -303,7 +303,9 @@ pub(crate) fn float_shape(
         });
     let path = match (shape, linear_gradient) {
         (_, Some(gradient)) => linear_gradient_shape_path(style, gradient, reference_box, misc.shape_image_threshold),
-        (Some(shape), None) => basic_shapes::basic_shape_device_path(shape, reference_box, 1.0).0,
+        (Some(shape), None) => {
+            basic_shapes::basic_shape_device_path(shape, reference_box, style.effective_zoom(), 1.0).0
+        }
         (None, None) => {
             // https://drafts.csswg.org/css-shapes-1/#shapes-from-box-values
             // The shape is the box, with the corners its border-radius gives it.

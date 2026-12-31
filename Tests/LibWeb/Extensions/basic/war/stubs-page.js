@@ -20,15 +20,11 @@
         "windows",
         "idle",
         "management",
+        "topSites",
         "privacy",
         "browserAction",
     ])
         report(`${name}: ${typeof browser[name]}`);
-
-    // Reading the current theme and listening for changes need no theme permission.
-    report(`theme.getCurrent(): ${await settle(browser.theme?.getCurrent())}`);
-    report(`theme.onUpdated: ${isEvent(browser.theme?.onUpdated)}`);
-    report(`theme.update without permission: ${typeof browser.theme?.update}`);
 
     const identities = browser.contextualIdentities;
     report(`contextualIdentities.query(): ${await settle(identities?.query({}))}`);
@@ -61,6 +57,34 @@
         `tabGroups events: ${["onCreated", "onUpdated", "onRemoved", "onMoved"].every(name => isEvent(groups?.[name]))}`
     );
 
+    const omnibox = browser.omnibox;
+    report(`omnibox suggestion: ${omnibox?.setDefaultSuggestion({ description: "Search" })}`);
+    try {
+        chrome.omnibox?.setDefaultSuggestion({});
+    } catch (error) {
+        report(`missing description: ${error.name}`);
+    }
+    for (const [label, args] of [
+        ["extra field", [{ description: "Search", content: "query" }]],
+        ["extra argument", [{ description: "Search" }, null]],
+    ]) {
+        try {
+            omnibox.setDefaultSuggestion(...args);
+            report(`omnibox ${label}: accepted`);
+        } catch (error) {
+            report(`omnibox ${label}: ${error.name}`);
+        }
+    }
+    const inputEvents = [
+        "onInputStarted",
+        "onInputChanged",
+        "onInputEntered",
+        "onInputCancelled",
+        "onDeleteSuggestion",
+    ];
+    report(`omnibox events: ${inputEvents.every(name => isEvent(omnibox?.[name]))}`);
+    report(`omnibox disposition: ${omnibox?.OnInputEnteredDisposition.NEWBACKGROUNDTAB}`);
+
     report(
         `notifications events: ${["onClicked", "onButtonClicked", "onClosed", "onShown"].every(name => isEvent(browser.notifications[name]))}`
     );
@@ -76,8 +100,6 @@
     );
     const tab = await browser.tabs.getCurrent();
     report(`no group: ${groups?.TAB_GROUP_ID_NONE === tab.groupId}, color: ${groups?.Color.BLUE}`);
-    report(`chrome.theme.getCurrent(window): ${await settle(chrome.theme?.getCurrent(tab.windowId))}`);
-    report(`theme.getCurrent(unknown window): ${await settle(browser.theme?.getCurrent(999999999))}`);
     // NB: Other tests open windows at the same time, so the IDs and the number of windows vary.
     const describeWindow = window =>
         `the tab's window ${window.id === tab.windowId}, ${window.type}, ${window.state}, incognito ${window.incognito}`;
@@ -197,9 +219,9 @@
     report(`browserAction.getTitle(): ${await settle(browser.browserAction.getTitle({}))}`);
     report(`browserAction.getPopup(): ${await settle(browser.browserAction.getPopup({}))}`);
     report(`browserAction.onClicked: ${isEvent(browser.browserAction.onClicked)}`);
-    report(`pageAction.show(): ${await settle(browser.pageAction.show(1))}`);
-    report(`pageAction.isShown(): ${await settle(browser.pageAction.isShown({ tabId: 1 }))}`);
-    report(`pageAction.getTitle(): ${await settle(browser.pageAction.getTitle({ tabId: 1 }))}`);
+    report(`pageAction.show(): ${await settle(browser.pageAction.show(tab.id))}`);
+    report(`pageAction.isShown(): ${await settle(browser.pageAction.isShown({ tabId: tab.id }))}`);
+    report(`pageAction.getTitle(): ${await settle(browser.pageAction.getTitle({ tabId: tab.id }))}`);
     report(`pageAction.onClicked: ${isEvent(browser.pageAction.onClicked)}`);
 
     report(`storage.managed.get(): ${await settle(browser.storage.managed.get())}`);

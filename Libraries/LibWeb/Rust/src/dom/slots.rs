@@ -25,9 +25,8 @@
 //!         for it, so a slot's assigned nodes are the slottable children of the host assigned to it, which is how they
 //!         are recomputed.
 //!
-//! What the slots' assignments mean for the systems whose state C++ keeps, the style engine, layout, and the
-//! signal slots of the similar-origin window agent, is done through SlotHooks, whose callbacks fire only where an
-//! assignment changes.
+//! What the slots' assignments mean for the style engine, layout, and the signal slots of the similar-origin window
+//! agent is done only where an assignment changes.
 
 use crate::css::style::arrival_walk::record_element_assigned_slot_changed;
 use crate::css::style::arrivals::{ElementInputChange, record_element_input_changed};
@@ -52,10 +51,12 @@ use super::document_shadow_roots::ShadowRootList;
 use super::element_objects::PayloadClass;
 use super::element_objects::RustPayload;
 use super::element_objects::payload_class;
+use super::element_style::settle_animations_of_flat_tree_subtree;
 use super::hooks;
 use super::id_map::IdMapField;
 use super::links;
 use super::links::SubtreeRoots;
+use super::mutation_observers;
 use super::node::NodeCell;
 use super::node_class::NodeClassId;
 use super::node_core::NodeMember;
@@ -67,6 +68,7 @@ use super::rare_extras::rare_extras;
 use super::raw_buffer::RawBuffer;
 use super::rooted_nodes::RootedNodes;
 use super::rooted_nodes::with_rooted_node_list;
+use super::rooted_nodes::with_rooted_nodes;
 use super::shadow_root::core_of;
 use super::strings::BorrowedString;
 use super::strings::OptionalFlyStringField;
@@ -77,6 +79,7 @@ use crate::css::style::slot_assignment;
 use crate::html::custom_element_registry::CustomElementRegistryMember;
 use crate::html::document_accessibility;
 use crate::html::inertness;
+use crate::render_state::BegunRead;
 use crate::stage::MainThread;
 
 /// A list of nodes that the cell which embeds it holds strongly, laid out as C++ reads it: the nodes as GC::Member<Node>s
@@ -140,16 +143,9 @@ impl NodeListField {
     /// The compressed pointers of the nodes, read for as long as the list is borrowed, during which nothing may call
     /// into C++.
     #[inline(always)]
-    fn pointers(&self) -> &[NodeMember] {
+    pub(crate) fn pointers(&self) -> &[NodeMember] {
         // SAFETY: Nothing grows or frees the buffer while the list is borrowed.
         unsafe { self.0.as_slice() }
-    }
-
-    /// The start of the buffer, which holds the nodes as GC::Member<Node>s, for C++, which reads them while the list
-    /// does not change.
-    #[inline(always)]
-    pub(crate) fn as_ptr(&self) -> *const NodeMember {
-        self.0.as_ptr()
     }
 
     /// The node at `index`.
@@ -206,6 +202,22 @@ impl NodeListField {
             core::ptr::copy(items.add(index + 1), items.add(index), size - index - 1);
             self.0.set_len(size - 1);
         }
+    }
+
+    /// Removes every mention of `node`, and keeps the order of the others.
+    pub(crate) fn remove_all(&self, node: NodeRef) {
+        let removed = Some(node.pointer());
+        let members = self.pointers();
+        let mut kept = 0;
+        for member in members {
+            let pointer = member.get();
+            if pointer != removed {
+                members[kept].set(pointer);
+                kept += 1;
+            }
+        }
+        // SAFETY: The buffer holds at least the `kept` nodes that moved to its start.
+        unsafe { self.0.set_len(kept) };
     }
 
     /// Removes the node at `index`, which the last node takes the place of.
@@ -477,6 +489,75 @@ impl ShadowRootCore {
     }
 }
 
+/// Has the next style update settle the animations of `element`, which terminate or resume where its slot leaves or
+/// takes it out of a `display: none` subtree. An assignment can go through no slot on its way to another.
+pub(super) fn note_assigned_slot_changed(element: NodeRef) {
+    // NB: What is not connected has no animations to settle: it starts them as it connects, with its slot as it is then.
+    if element.is_connected() {
+        element
+            .document_core()
+            .elements_whose_assigned_slot_changed()
+            .push(element);
+    }
+}
+
+pub(super) fn forget_assigned_slot_change(document: NodeRef, element: NodeRef) {
+    let core = document.document_core();
+    for noted in [
+        core.elements_whose_assigned_slot_changed(),
+        core.elements_whose_assigned_slot_change_flew_past(),
+    ] {
+        noted.remove_all(element);
+    }
+}
+
+pub(crate) fn has_noted_assigned_slot_changes(document: NodeRef) -> bool {
+    !document
+        .document_core()
+        .elements_whose_assigned_slot_changed()
+        .is_empty()
+}
+
+/// Leaves the changes that a style update of `document` which flies knows of to the drain of its reactions.
+pub(crate) fn note_style_update_flew_past_assigned_slot_changes(document: NodeRef) {
+    let core = document.document_core();
+    let noted = core.elements_whose_assigned_slot_changed();
+    for index in 0..noted.len() {
+        core.elements_whose_assigned_slot_change_flew_past()
+            .push(noted.get(index));
+    }
+    noted.clear();
+}
+
+pub(crate) fn settle_animations_after_assigned_slot_changes(
+    main_thread: &mut MainThread<'_>,
+    document: NodeRef,
+    read: &BegunRead,
+    flew_past: bool,
+) {
+    let core = document.document_core();
+    let noted = match flew_past {
+        true => core.elements_whose_assigned_slot_change_flew_past(),
+        false => core.elements_whose_assigned_slot_changed(),
+    };
+    if noted.is_empty() {
+        return;
+    }
+    with_rooted_nodes(main_thread, |main_thread, elements| {
+        for index in 0..noted.len() {
+            elements.push(noted.get(index));
+        }
+        noted.clear();
+        for index in 0..elements.len() {
+            let element = elements.get(index);
+            // NB: Leaving took the animations of what left along.
+            if element.is_connected() {
+                settle_animations_of_flat_tree_subtree(main_thread, read, element);
+            }
+        }
+    });
+}
+
 /// Has `slottable`'s assigned slot go from `old_slot` to `new_slot`, and its inertness follow.
 fn assigned_slot_changed(
     main_thread: &mut MainThread<'_>,
@@ -490,7 +571,7 @@ fn assigned_slot_changed(
         blocking_wheel_handlers::update_state_for_subtree(main_thread, slottable);
     }
     if slottable.is_element() {
-        hooks::note_element_assigned_slot_changed(main_thread, slottable);
+        note_assigned_slot_changed(slottable);
         record_element_assigned_slot_changed(main_thread, slottable, old_slot);
     }
     document_accessibility::assigned_slot_changed(main_thread, slottable, old_slot);
@@ -872,7 +953,7 @@ pub(super) fn assign_slottables(main_thread: &mut MainThread<'_>, slot: NodeRef)
     //         slot projects its slottables, and which Text nodes are among them. A changed assignment also invalidates
     //         the slot's layout and style.
     if assignment_changed {
-        signal_a_slot_change(main_thread, slot);
+        signal_a_slot_change(slot);
     }
     if slot.core().style_node_id().is_some() {
         slot_assignment::record_slot_assignment_changed(main_thread, slot);
@@ -972,12 +1053,14 @@ fn change_assigned_slot(
     }
     assigned_slot_changed(main_thread, slottable, old_slot, new_slot);
     set_needs_assignment(changed_slot, shadow_root);
-    signal_a_slot_change(main_thread, changed_slot);
+    signal_a_slot_change(changed_slot);
     document_accessibility::invalidate_node(main_thread, changed_slot);
     slot_assignment_changed(main_thread, changed_slot);
     document_highlights::slot_assignment_changed(main_thread, changed_slot.document());
 }
 
+/// Invalidates the layout tree and the style that the changed assignment of `slot` changes, and tells whoever reads the
+/// accessibility tree that it changed.
 fn slot_assignment_changed(main_thread: &mut MainThread<'_>, slot: NodeRef) {
     set_needs_layout_tree_update(main_thread, slot, LayoutTreeUpdateReason::SlotAssignmentChange);
     record_element_input_changed(main_thread, slot, ElementInputChange::SlotAssignment);
@@ -988,12 +1071,12 @@ fn slot_assignment_changed(main_thread: &mut MainThread<'_>, slot: NodeRef) {
 }
 
 /// https://dom.spec.whatwg.org/#signal-a-slot-change
-fn signal_a_slot_change(main_thread: &mut MainThread<'_>, slot: NodeRef) {
+fn signal_a_slot_change(slot: NodeRef) {
     // To signal a slot change, for a slot slot:
     // 1. Append slot to slot's relevant agent's signal slots.
     // 2. Queue a mutation observer microtask.
     // NB: The bindings, which keep the agent's signal slots, do both.
-    hooks::signal_a_slot_change(main_thread, slot);
+    (mutation_observers::hooks().signal_a_slot_change)(slot.cell());
 }
 
 /// Whether `slot`, a slot of the shadow tree of `shadow_root`, has no assigned nodes, which are brought up to date
@@ -1075,7 +1158,7 @@ pub(super) fn assign_slots_after_linking(
     //    signal a slot change for parent.
     let parent_root = parent.root();
     if parent_root.is_shadow_root() && is_slot(parent) && assigned_nodes_are_empty(main_thread, parent, parent_root) {
-        signal_a_slot_change(main_thread, parent);
+        signal_a_slot_change(parent);
     }
 
     // 6. Run assign slottables for a tree with node's root.
@@ -1125,7 +1208,7 @@ fn assign_slots_after_unlinking_from_shadow_tree(
     // 9. If parent's root is a shadow root, and parent is a slot whose assigned nodes is the empty list, then run
     //    signal a slot change for parent.
     if is_slot(parent) && assigned_nodes_are_empty(main_thread, parent, parent_root) {
-        signal_a_slot_change(main_thread, parent);
+        signal_a_slot_change(parent);
     }
 
     // 10. If node has an inclusive descendant that is a slot:
@@ -1224,12 +1307,6 @@ pub(super) fn run_name_attribute_change_steps(
 }
 
 /// Brings the assigned nodes of every slot of `document` up to date.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_assign_slottables_if_needed(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
-    assign_slottables_of_document_if_needed(&mut main_thread, document);
-}
-
 pub(crate) fn assign_slottables_of_document_if_needed(main_thread: &mut MainThread<'_>, document: NodeRef) {
     while let Some(shadow_root) = document_shadow_roots::first(document, ShadowRootList::NeedingSlotAssignment) {
         assign_slottables_if_needed(main_thread, shadow_root);
@@ -1380,12 +1457,14 @@ pub(crate) fn for_each_assigned_node(
 mod tests {
     use super::super::attr::NamedNodeMapCore;
     use super::super::node_core::NodeType;
+    use super::super::prefix::ElementPrefix;
     use super::super::test_tree::node;
     use super::*;
     use crate::html::select::SelectCore;
 
     #[test]
     fn minor_collections_can_skip_the_cells_with_lists() {
+        assert!(ElementPrefix::edge_stores().are_recorded());
         assert!(SlotCore::edge_stores().are_recorded());
         assert!(SelectCore::edge_stores().are_recorded());
         assert!(NamedNodeMapCore::edge_stores().are_recorded());

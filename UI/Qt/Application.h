@@ -160,6 +160,11 @@ public:
     };
     // Reopens the given closed tab or window, or else the one closed most recently, and gives the tab that it activated.
     Tab* reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> = {}, ReopenClosedWindow = ReopenClosedWindow::InNewWindow);
+    struct RestoredSession {
+        u64 tab_id { 0 };
+        Optional<u64> window_key {};
+    };
+    Optional<RestoredSession> reopen_closed_session_for_extension(RecentlyClosedSessionUnit const&);
     void open_file();
     static void choose_file_to_open(QWidget*, WebView::IsPrivate, Function<void(URL::URL)> on_chosen);
     // A picker goes away with its parent, unanswered.
@@ -272,7 +277,7 @@ private:
 
     explicit Application();
 
-    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow);
+    void present_window(BrowserWindow&, WindowConfiguration const&, ShowWindow, RestoredSessionWindow const* = nullptr);
     ExtensionWindow& open_extension_window(URL::URL const&, String const& extension_name, WindowConfiguration const&);
 
     // The page settings the Hub had in effect when this process started.
@@ -365,7 +370,7 @@ private:
     bool supports_vertical_tabs() const { return true; }
     bool supports_client_side_window_decorations() const
     {
-#if defined(AK_OS_MACOS)
+#if defined(AK_OS_MACOS) || defined(AK_OS_WINDOWS)
         return false;
 #else
         return true;
@@ -398,7 +403,7 @@ private:
     void did_change_gpu_painting(bool enabled);
     void update_cpu_painting_bars() const;
     void on_recently_closed_entries_changed() const;
-    void did_clear_history_since(UnixDateTime);
+    bool clear_history_since(UnixDateTime);
     void create_session_store(ByteString const& data_directory, bool persists_sessions);
     void create_history_store(ByteString const& data_directory, bool uses_sql_database);
     void quit_for_signal();

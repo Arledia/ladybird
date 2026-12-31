@@ -23,6 +23,7 @@ namespace Test {
 struct PageResponse {
     StringView status { "200 OK"sv };
     StringView content_type { "text/html"sv };
+    StringView cache_control { "no-store"sv };
     StringView headers {};
     StringView body {};
     bool hold { false };
@@ -55,11 +56,13 @@ public:
         return URL::Parser::basic_parse(ByteString::formatted("http://{}:{}{}", host, *m_server->local_port(), path_and_query)).release_value();
     }
 
-    // Sends the responses held so far.
-    void send_held_responses()
+    // Sends the responses held so far, or only those for the path.
+    void send_held_responses(Optional<StringView> path = {})
     {
         for (auto& connection : m_connections) {
             if (!connection->held_response.has_value() || connection->closed)
+                continue;
+            if (path.has_value() && connection->path != *path)
                 continue;
             MUST(connection->socket->write_until_depleted(connection->held_response->bytes()));
             connection->held_response.clear();
@@ -94,6 +97,7 @@ private:
 
         NonnullOwnPtr<Core::TCPSocket> socket;
         ByteBuffer data {};
+        ByteString path {};
         Optional<ByteString> held_response {};
         bool closed { false };
     };
@@ -121,9 +125,10 @@ private:
             return;
 
         auto path = data.split_view("\r\n"sv)[0].split_view(' ')[1];
+        connection.path = path;
         auto response = m_respond(path, data);
-        auto response_text = ByteString::formatted("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n{}\r\n{}",
-            response.status, response.content_type, response.body.length(), response.headers, response.body);
+        auto response_text = ByteString::formatted("HTTP/1.1 {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: {}\r\n{}\r\n{}",
+            response.status, response.content_type, response.body.length(), response.cache_control, response.headers, response.body);
         if (response.hold_last_byte) {
             VERIFY(!response.body.is_empty());
             auto prefix_length = response_text.length() - 1;

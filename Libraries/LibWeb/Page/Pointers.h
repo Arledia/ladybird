@@ -12,7 +12,6 @@
 #include <LibWeb/DOM/RustFFI.h>
 #include <LibWeb/Forward.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
-#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Page/DragEvent.h>
 #include <LibWebCommon/Page/InputEvent.h>
 #include <LibWebCommon/Page/InputTrace.h>
@@ -175,17 +174,6 @@ struct ContextMenuText {
     bool has_selection { false };
 };
 
-// What a clock lane reads of a drag selecting the page's text by characters, which it shows beside a task.
-struct SelectionDragForLanes {
-    // A StyleNodeID, or 0 where there is no such drag.
-    u32 anchor { 0 };
-    // Where the anchor is a text node, the offset in its text.
-    u32 anchor_offset { 0 };
-    // Where the anchor is an element, the first child after the boundary point that the lane knows of.
-    u32 anchor_child { 0 };
-    CSSPixelRect scrollport {};
-};
-
 // A file that the user drags into the page from outside it, whose contents pass to the drag data store.
 struct DraggedFile {
     ByteBuffer* contents_owner;
@@ -259,7 +247,7 @@ bool web_page_find_context_menu_target(ContextMenu const&, ContextMenuTarget&);
 void web_page_pointers_select_text_for_context_menu(GC::ForeignCell&, ContextMenu const&, DOM::Node const* link, ContextMenuText&);
 void web_page_pointers_open_keyboard_context_menu(GC::ForeignCell&, u32 modifiers, PointerInputOutcome&);
 void web_page_pointers_run_auto_scrolls(GC::ForeignCell&, double frame_timestamp);
-void web_page_pointers_selection_drag_for_lanes(GC::ForeignCell const&, SelectionDragForLanes&);
+void web_page_pointers_selection_drag_for_lanes(GC::ForeignCell const&, Layout::RustFFI::SelectionDragForLanes&);
 void web_page_pointers_release_mouse(GC::ForeignCell&, MouseRelease);
 void web_page_pointers_forget_active_document(GC::ForeignCell&);
 void web_page_pointers_clear_hover_for_next_test(GC::ForeignCell&, MouseContext const&);
@@ -270,12 +258,7 @@ DOM::RustFFI::EventResult web_page_pointers_handle_input(GC::ForeignCell&, Point
 // Defined in Bindings/Rust/src/page/pointers/key_input.rs.
 DOM::RustFFI::EventResult web_page_pointers_handle_keydown(GC::ForeignCell&, MouseContext const&, KeyStroke const&, TextEditingCommand const*, size_t command_count);
 DOM::RustFFI::EventResult web_page_pointers_handle_keyup(GC::ForeignCell&, KeyStroke const&);
-DOM::Node* web_page_pointers_active_document(GC::ForeignCell*);
-bool web_page_pointers_of_content(DOM::Node* container, GC::ForeignCell**);
-DOM::Node* web_page_pointers_keyboard_activation_target(GC::ForeignCell*, DOM::RustFFI::KeyboardActivationStep, DOM::Node* element);
-void web_page_pointers_add_key_kept_by_media_controls(GC::ForeignCell*, u32 key);
-bool web_page_pointers_take_key_kept_by_media_controls(GC::ForeignCell*, u32 key);
-void web_page_pointers_scroll_for_key(GC::ForeignCell*, DOM::Node* document, u32 key, DOM::RustFFI::KeyScroll);
+void web_page_pointers_forget_keyboard_activation_target(GC::ForeignCell&);
 DOM::Node* web_page_pointers_scroll_target_of_keys(GC::ForeignCell&);
 
 // Defined in Page/EventHandler.cpp.

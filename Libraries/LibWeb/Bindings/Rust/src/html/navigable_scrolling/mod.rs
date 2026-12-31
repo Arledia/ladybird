@@ -35,17 +35,19 @@ use libcompositing_rust::scrolling::scroll_snap_selection::{SnapSelectionStrateg
 use libcompositing_rust::scrolling::smooth_scroll_animation::SmoothScrollAnimation;
 use libcompositing_rust::scrolling::{ScrollAnimationKind, ScrollRequest};
 use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, Gc, GcRefCell, GcWeak, MarkedVec, Trace, Vm};
+use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::bindings::OnMainThreadByContract;
 use libweb_rust::dom::box_description::FfiAsyncScrollNodeStableId as StableId;
 use libweb_rust::dom::cssom_view::{self, ScrollBox, ScrollBoxLookup, ScrollLayoutUpdate};
 use libweb_rust::dom::node::NodeCell;
+use libweb_rust::dom::promise::PromiseRef;
+pub(crate) use libweb_rust::dom::scroll_hooks::ScrollBehavior;
+use libweb_rust::dom::scroll_hooks::ScrollHooks;
 use libweb_rust::dom::visual_viewport::DocumentVisualViewport;
 
 use crate::bindings::cpp_cell::{CppCell, vm_of_cell};
-use crate::bindings::environment_settings_object::CppEnvironmentSettingsObject;
-use crate::bindings::interface::{Ref, cell_from_abi};
+use crate::bindings::interface::{Ref, cell_from_abi, realm_of_node_document};
 use crate::bindings::promise::queue_a_microtask;
-use crate::bindings::services::web_bindings_relevant_settings_object_of_node_document;
 use crate::bindings::world::StoredPromise;
 use crate::css::visual_viewport::VisualViewport;
 use crate::dom::document::CppDocument;
@@ -83,22 +85,66 @@ pub(crate) enum CompositorScrollRequest {
     ProgrammaticJumpEvenIfUnmoved,
 }
 
-/// Laid out as Bindings::ScrollBehavior.
-#[repr(u8)]
-#[allow(dead_code, reason = "C++ passes the variants")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ScrollBehavior {
-    Auto,
-    Instant,
-    Smooth,
-}
-
 impl From<crate::css::css::ScrollBehavior> for ScrollBehavior {
     fn from(behavior: crate::css::css::ScrollBehavior) -> Self {
         match behavior {
             crate::css::css::ScrollBehavior::Auto => Self::Auto,
             crate::css::css::ScrollBehavior::Instant => Self::Instant,
             crate::css::css::ScrollBehavior::Smooth => Self::Smooth,
+        }
+    }
+}
+
+/// The scrolls that libweb_rust asks for.
+pub(crate) const HOOKS: ScrollHooks = ScrollHooks {
+    scroll_into_view: |target, block, inline, scroll_mode| {
+        scroll_into_view::scroll_into_view(target, ScrollBehavior::Auto, block, inline, scroll_mode);
+    },
+    scroll_caret_into_view: scroll_into_view::scroll_caret_into_view,
+    jump_to_scroll_offset: |document, id, offset| {
+        if let Some(scrolling) = scrolling_of_document(document)
+            && let Some(scrolling_box) = ScrollBox::of(on_main_thread(), document, id, ScrollBoxLookup::Layout)
+        {
+            let _call_in = scrolling.call_in();
+            scrolling.set_scroll_offset(scrolling_box, offset, CompositorScrollRequest::ProgrammaticJump);
+        }
+    },
+    perform_a_scroll: perform_a_scroll_of_element,
+    scroll_window: |window, x, y, behavior, relative_displacement, promise| {
+        window_scroll::scroll(
+            core::ptr::from_ref(window).cast_mut().cast(),
+            Some(x),
+            Some(y),
+            behavior,
+            promise.map(StoredPromise::from),
+            relative_displacement,
+        );
+    },
+};
+
+/// Performs a scroll of `element` to `position` with `behavior` where its document has a navigable, as for the
+/// displacement of a scrollBy() call if there is one, and resolves `promise` with the promise that returns, or else
+/// with undefined.
+fn perform_a_scroll_of_element(
+    element: &NodeCell,
+    position: CssPixelPoint,
+    behavior: ScrollBehavior,
+    relative_displacement: Option<CssPixelPoint>,
+    promise: Option<PromiseRef>,
+) {
+    let document = dom_bindings::node_document(on_main_thread(), element);
+    let scroll_promise = scrolling_of_document(document.cell()).map(|scrolling| {
+        let element = (
+            CppCell::of_node(element),
+            cssom_view::unique_id_of(on_main_thread(), element),
+        );
+        scrolling.perform_a_scroll(Some(element), position, behavior, relative_displacement)
+    });
+    if let Some(promise) = promise.map(StoredPromise::from) {
+        let vm = Vm::of_this_thread();
+        match scroll_promise {
+            Some(scroll_promise) => promise.resolve(vm, scroll_promise),
+            None => promise.resolve(vm, Value::UNDEFINED),
         }
     }
 }
@@ -619,11 +665,7 @@ impl Document {
 
     /// The relevant realm of the document, which names its main world.
     fn realm(&self) -> Gc<Realm> {
-        // SAFETY: The document is live, and so is its relevant settings object.
-        unsafe {
-            CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(self.ptr()))
-        }
-        .realm()
+        realm_of_node_document(self.node())
     }
 
     fn layout_is_usable(&self) -> bool {

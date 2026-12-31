@@ -5,9 +5,7 @@
  */
 
 //! The members of the DocumentOrShadowRoot and ParentNode mixins, and of the other members that several node interfaces
-//! share, that are implemented in Rust. They call LibWeb through the exports in DOM/NodeBindingsExports.cpp.
-
-use core::ffi::c_void;
+//! share, that are implemented in Rust.
 
 use ak::{Utf16FlyString, Utf16String};
 use libjs_rust::api::{MarkedVec, Vm};
@@ -27,25 +25,12 @@ use crate::dom::element::CppElement;
 use crate::dom::html_collection::HTMLCollection;
 use crate::dom::node::node_of;
 use crate::dom::node_list::NodeList;
-use crate::html::custom_element_registry::CustomElementRegistry;
+use crate::html::custom_element_registry::{CustomElementRegistry, registry_of};
 use crate::html::custom_state_set::CustomStateSet;
-
-/// The objects of a node that web_dom_node_object() reads.
-#[derive(Clone, Copy)]
-#[repr(u8)]
-pub(crate) enum NodeObject {
-    CustomElementRegistry = 0,
-}
-
-unsafe extern "C" {
-    fn web_dom_active_element(document_or_shadow_root: *mut c_void) -> *mut c_void;
-    pub(crate) fn web_dom_node_object(node: *mut c_void, which: NodeObject) -> *mut c_void;
-}
 
 /// https://html.spec.whatwg.org/multipage/interaction.html#dom-documentorshadowroot-activeelement
 pub(crate) fn active_element_of(this: &DomNode) -> Option<DomNode> {
-    // SAFETY: The node is a live document or shadow root, and LibWeb returns null or a live element.
-    unsafe { DomNode::from_ptr(web_dom_active_element(this.as_ptr())) }
+    dom_bindings::active_element(this.on_main_thread(), this.cell()).map(node_of)
 }
 
 /// The collection `which` of the node, which the node keeps. `T` must be the interface of the collection.
@@ -54,10 +39,7 @@ pub(crate) fn child_collection<T: Interface>(
     cx: &BrandedCallContext<'_>,
     which: ChildCollection,
 ) -> Ref<T> {
-    let collection = dom_bindings::child_collection(cx, this.cell(), which, |recipe| {
-        // SAFETY: The node is live, and the bindings run on the main thread.
-        unsafe { new_collection(this.cell(), recipe) }
-    });
+    let collection = dom_bindings::child_collection(cx, this.cell(), which);
     // SAFETY: The node keeps the cell of the collection alive.
     unsafe { cell_from_abi(collection.as_ptr()) }
 }
@@ -65,31 +47,24 @@ pub(crate) fn child_collection<T: Interface>(
 /// The collection that getElementsByTagName() returns with the node as root.
 fn collection_by_tag_name(this: &DomNode, cx: impl OnMainThread, qualified_name: &Utf16String) -> Ref<HTMLCollection> {
     let qualified_name = Utf16FlyString::from_utf16_string(qualified_name);
-    let collection = dom_bindings::elements_by_tag_name(cx, this.cell(), qualified_name, |recipe| {
-        // SAFETY: The node is live, and the bindings run on the main thread.
-        unsafe { new_collection(this.cell(), recipe) }
-    });
+    let collection = dom_bindings::elements_by_tag_name(cx, this.cell(), qualified_name);
     // SAFETY: The cell is that of a live HTMLCollection, which the caller holds as it is wrapped.
     unsafe { cell_from_abi(collection.as_ptr()) }
 }
 
 /// A new collection rooted at the node, made with `recipe`.
 fn new_collection_of(this: &DomNode, recipe: CollectionRecipe) -> Ref<HTMLCollection> {
-    // SAFETY: The node is live, and the bindings run on the main thread.
-    let collection = unsafe { new_collection(this.cell(), recipe) };
+    let collection = new_collection(this.cell(), recipe);
     // SAFETY: The cell is that of a new HTMLCollection, which the caller holds as it is wrapped.
-    unsafe { cell_from_abi(collection.as_ptr()) }
+    unsafe { cell_from_abi(collection.as_ptr().cast()) }
 }
 
 /// https://dom.spec.whatwg.org/#dom-documentorshadowroot-customelementregistry
 pub(crate) fn custom_element_registry(
     this: &DomNode,
-    _: &BrandedCallContext<'_>,
+    cx: &BrandedCallContext<'_>,
 ) -> WebIdlResult<Option<Ref<CustomElementRegistry>>> {
-    // SAFETY: The node is a live document, shadow root or element.
-    let registry = unsafe { web_dom_node_object(this.as_ptr(), NodeObject::CustomElementRegistry) };
-    // SAFETY: LibWeb returns the cell of a live CustomElementRegistry, or null.
-    Ok((!registry.is_null()).then(|| unsafe { cell_from_abi(registry) }))
+    Ok(dom_bindings::look_up_a_custom_element_registry(cx, this.cell()).map(registry_of))
 }
 
 /// https://drafts.csswg.org/cssom/#dom-documentorshadowroot-stylesheets

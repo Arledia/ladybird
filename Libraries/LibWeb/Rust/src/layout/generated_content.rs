@@ -35,12 +35,25 @@ pub(crate) fn marker_gradient(style: ComputedValuesView<'_>) -> Option<&StyleVal
     if !style.content_keyword_is_normal() {
         return None;
     }
-    match style.inherited_list().list_style_image.data()? {
-        gradient @ (StyleValueData::LinearGradient { .. }
-        | StyleValueData::ConicGradient { .. }
-        | StyleValueData::RadialGradient { .. }) => Some(gradient),
-        _ => None,
-    }
+    style
+        .inherited_list()
+        .list_style_image
+        .data()
+        .filter(|image| image.is_generated_image())
+}
+
+/// The gradient or color image that replaces the contents of a box with `style`, if its `content` is one alone.
+pub(crate) fn content_replacement_gradient(style: ComputedValuesView<'_>) -> Option<&StyleValueData> {
+    let StyleValueData::Content(payload) = style.content_value()? else {
+        return None;
+    };
+    let StyleValueData::ValueList { values, .. } = payload.content.optional_data()? else {
+        return None;
+    };
+    let [image] = values.as_slice() else {
+        return None;
+    };
+    image.optional_data().filter(|image| image.is_generated_image())
 }
 
 /// What a list marker whose `content` is `normal` shows, resolved from the published records of the

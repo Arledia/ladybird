@@ -566,6 +566,31 @@ fn truthiness_values_and_tag_branches() {
 }
 
 #[test]
+fn branch_on_not_only_builds_a_phi_if_the_boolean_stays_live() {
+    let build = |value| {
+        let program = assemble(|label| {
+            vec![
+                Instruction::Not { dst: r(5), src: a(0) },
+                Instruction::JumpTrue {
+                    condition: r(5),
+                    target: label(3),
+                },
+                Instruction::Return { value: c(0) },
+                Instruction::Return { value },
+            ]
+        });
+        let snapshot = snapshot_for(&program, test_layout());
+        let graph = build_graph(&snapshot, crate::test_zone()).unwrap();
+        dump(&graph, &test_layout())
+    };
+    let text = build(c(1));
+    assert_eq!(text.matches("BranchTruthy").count(), 1, "{text}");
+    assert!(!text.contains("Phi"), "{text}");
+    let text = build(r(5));
+    assert!(text.contains("Phi (#false, #true"), "{text}");
+}
+
+#[test]
 fn truthiness_fallback_calls_stay_in_loops() {
     // `do { } while (a0)`, whose truthiness fallback calls the runtime.
     let program = assemble(|label| {
@@ -752,6 +777,7 @@ fn instanceof_depends_on_the_prototype_chain_of_the_target() {
                 bits: value::tagged(value::OBJECT_TAG) | function.test_address(),
                 cell: Some(function),
                 is_plain_object: false,
+                stable_shape: None,
                 intrinsic: None,
                 inline_executable: None,
                 typed_array: None,
@@ -1864,7 +1890,10 @@ pub(crate) mod inlining {
         callee_snapshot.cell = CellId::from_address(0x200);
         callee_snapshot.function = Some(function);
         callee_snapshot.supports_legacy_arguments = !function.strict;
-        callee_snapshot.environment = Some(CellId::from_address(ENVIRONMENT));
+        callee_snapshot.function_fields = Some(crate::snapshot::FunctionFrameFields {
+            environment: CellId::from_address(ENVIRONMENT),
+            ..Default::default()
+        });
         snapshot.options.inlining = InliningLimits {
             always_inlined_instructions: 10,
             max_construct_instructions: 50,
@@ -1930,7 +1959,10 @@ pub(crate) mod inlining {
         add_program(&mut nested, &identity, test_layout());
         nested.executables[2].cell = CellId::from_address(0x300);
         nested.executables[2].function = Some(inner);
-        nested.executables[2].environment = Some(CellId::from_address(ENVIRONMENT));
+        nested.executables[2].function_fields = Some(crate::snapshot::FunctionFrameFields {
+            environment: CellId::from_address(ENVIRONMENT),
+            ..Default::default()
+        });
         nested.executables[0].closure_templates = nested.add(&[template(function.shared_data, 1)]);
         nested.executables[1].closure_templates = nested.add(&[template(inner.shared_data, 2)]);
         nested.options.inlining.always_inlined_instructions = 0;
@@ -2430,7 +2462,10 @@ pub(crate) mod inlining {
             let executable = &mut snapshot.executables[index];
             let function = executable.function.as_mut().unwrap();
             function.function = CellId::from_address(CALLEE_FUNCTION + (index as u64 - 1) * 0x100);
-            executable.environment = Some(CellId::from_address(ENVIRONMENT + (index as u64 - 1) * 0x100));
+            executable.function_fields = Some(crate::snapshot::FunctionFrameFields {
+                environment: CellId::from_address(ENVIRONMENT + (index as u64 - 1) * 0x100),
+                ..Default::default()
+            });
             executable.feedback.call = calls;
         }
         let text = dump(&optimized_graph(&snapshot), &test_layout());
@@ -2996,27 +3031,27 @@ fn subtract_boolean_operands_as_integers() {
 }
 
 #[test]
-fn bitwise_operands_that_were_booleans_are_read_as_int32s() {
+fn bitwise_operands_use_their_int32_payload() {
     use crate::snapshot::arith_feedback::{BOOLEAN, INT32, OTHER, STRING};
     let text = dump_bitwise_or(INT32 | BOOLEAN);
-    assert_eq!(text.matches("BranchInt32OrBoolean").count(), 2, "{text}");
+    assert_eq!(text.matches("BranchInt32Payload").count(), 2, "{text}");
     assert!(text.contains("Int32BitwiseOr"), "{text}");
     // Operands of other kinds never came, so they exit rather than run the slow path.
     assert!(
         text.contains("Exit SlowPath") && !text.contains("CallSlowPath"),
         "{text}"
     );
-    // Other kinds that came, like undefined or strings, take the slow path.
+    // Keep a slow path for other operands, like objects and strings.
     for other in [OTHER, STRING] {
         let text = dump_bitwise_or(INT32 | BOOLEAN | other);
         assert_eq!(text.matches("CallSlowPath BitwiseOr").count(), 1, "{text}");
     }
-    // Other operands, like undefined, are no booleans.
+    // Undefined has a zero payload even at a site that has seen no booleans.
     let text = dump_bitwise_or(INT32 | OTHER);
-    assert!(!text.contains("BranchInt32OrBoolean"), "{text}");
-    // Without booleans, int32 speculation checks the operands instead.
+    assert_eq!(text.matches("BranchInt32Payload").count(), 2, "{text}");
+    // With only int32s, int32 speculation checks the operands instead.
     let text = dump_bitwise_or(INT32);
-    assert!(!text.contains("BranchInt32OrBoolean"), "{text}");
+    assert!(!text.contains("BranchInt32Payload"), "{text}");
     assert_eq!(text.matches("CheckInt32").count(), 2, "{text}");
 }
 
@@ -3053,6 +3088,7 @@ fn captured_object_bindings_are_guarded_before_becoming_constants() {
             bits,
             cell: Some(object),
             is_plain_object: false,
+            stable_shape: None,
             intrinsic: None,
             inline_executable: None,
             typed_array: None,
@@ -3106,6 +3142,7 @@ fn captured_typed_arrays_use_guarded_fixed_lengths() {
             bits,
             cell: Some(object),
             is_plain_object: false,
+            stable_shape: None,
             intrinsic: None,
             inline_executable: None,
             has_instance: None,
@@ -3256,6 +3293,7 @@ mod globals {
                 inline_executable: None,
                 cell: None,
                 is_plain_object: false,
+                stable_shape: None,
                 intrinsic: None,
                 has_instance: None,
                 typed_array: None,

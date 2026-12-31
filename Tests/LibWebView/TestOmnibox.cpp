@@ -30,6 +30,7 @@ AutocompleteSuggestion row(AutocompleteSuggestionSource source, StringView text)
         .highlight_input = {},
         .can_be_automatically_selected = true,
         .can_be_inline_completed = source == AutocompleteSuggestionSource::History || source == AutocompleteSuggestionSource::WebUI,
+        .extension_load_serial = {},
     };
 }
 
@@ -50,6 +51,7 @@ AutocompleteSuggestion non_automatic_history_row(StringView url, StringView titl
         .favicon_png = {},
         .highlight_input = {},
         .can_be_automatically_selected = false,
+        .extension_load_serial = {},
     };
 }
 
@@ -90,6 +92,13 @@ public:
         ++cancel_count;
     }
 
+    virtual bool accept_extension_input(String const& text, Optional<u64> load_serial, u64) override
+    {
+        return on_accept_extension_input ? on_accept_extension_input(text, load_serial) : false;
+    }
+
+    virtual bool extension_input_needs_refresh() const override { return extension_input_invalidated; }
+
     virtual void record_engagement(WebView::OmniboxEngagement engagement) override
     {
         engagements.append(move(engagement));
@@ -116,6 +125,8 @@ public:
     }
 
     Function<void()> after_delivery;
+    Function<bool(String const&, Optional<u64>)> on_accept_extension_input;
+    bool extension_input_invalidated { false };
 
     Vector<String> queries;
     Vector<WebView::AutocompleteQueryID> query_ids;
@@ -937,6 +948,23 @@ TEST_CASE(a_literal_url_suggestion_never_completes)
     EXPECT_EQ(harness.commits.last(), "t.example/path"sv);
 }
 
+TEST_CASE(a_typed_address_leads_when_the_text_is_not_completed_to_the_top_row)
+{
+    auto typed_address = literal_row("site.example"sv);
+    typed_address.is_verbatim = true;
+
+    Harness harness;
+    harness.begin_editing("site.example"sv);
+    harness.omnibox.show_all_suggestions();
+    harness.provider->deliver({ history_row("https://site.example/page"sv), typed_address });
+    EXPECT_EQ(harness.display_text, "site.example"sv);
+    EXPECT_EQ(harness.omnibox.suggestions().first().source, AutocompleteSuggestionSource::LiteralURL);
+    EXPECT_EQ(harness.omnibox.selected_suggestion(), 0u);
+
+    harness.omnibox.return_pressed();
+    EXPECT_EQ(harness.commits.last(), "site.example"sv);
+}
+
 TEST_CASE(a_web_ui_suggestion_completes_and_commits_as_a_url)
 {
     Harness harness;
@@ -1378,6 +1406,37 @@ TEST_CASE(rows_held_while_suspended_show_on_resuming)
     EXPECT_EQ(harness.provider->queries.size(), queries_before_resuming);
     EXPECT(!harness.omnibox.has_pending_suggestions());
     EXPECT(harness.omnibox.is_popup_visible());
+}
+
+TEST_CASE(extension_rows_refresh_only_after_owner_is_lost)
+{
+    Harness harness;
+    harness.begin_editing();
+    harness.press_key('b');
+
+    auto typed = row(AutocompleteSuggestionSource::Extension, "b"sv);
+    typed.extension_load_serial = 42;
+    auto old = row(AutocompleteSuggestionSource::Extension, "b old"sv);
+    old.extension_suggestion_id = 1;
+    harness.provider->deliver({ typed, old });
+    EXPECT(harness.omnibox.select_next_suggestion());
+
+    harness.omnibox.set_suspended(true);
+    auto queries_before_resuming = harness.provider->queries.size();
+    harness.omnibox.set_suspended(false);
+    EXPECT_EQ(harness.provider->queries.size(), queries_before_resuming);
+    EXPECT_EQ(harness.omnibox.selected_suggestion(), 1u);
+
+    harness.omnibox.set_suspended(true);
+    harness.provider->extension_input_invalidated = true;
+    harness.omnibox.set_suspended(false);
+    EXPECT_EQ(harness.provider->queries.size(), queries_before_resuming + 1);
+
+    auto fresh = row(AutocompleteSuggestionSource::Extension, "b fresh"sv);
+    fresh.extension_suggestion_id = 2;
+    harness.provider->deliver({ typed, fresh });
+    EXPECT_EQ(harness.omnibox.suggestions().size(), 2u);
+    EXPECT_EQ(harness.omnibox.suggestions()[1].extension_suggestion_id, 2u);
 }
 
 TEST_CASE(refreshed_rows_held_while_suspended_keep_the_chosen_row)
@@ -1904,6 +1963,48 @@ TEST_CASE(deleting_a_visited_hosts_port_submits_the_search)
     EXPECT_EQ(scenario.harness.commit_destination_kinds.last(), WebView::OmniboxDestinationKind::Search);
 }
 
+TEST_CASE(scenario_typing_a_whole_host_keeps_the_completion_of_its_port)
+{
+    ScenarioProfile profile;
+    profile.visit("http://localhost:8792/"sv, "Local server"sv, 3);
+    Scenario scenario(move(profile));
+    scenario.type("local"sv);
+    EXPECT_EQ(scenario.harness.display_text, "localhost:8792"sv);
+    EXPECT_EQ(scenario.harness.selection_start, 5u);
+
+    scenario.type("host"sv);
+    EXPECT_EQ(scenario.harness.display_text, "localhost:8792"sv);
+    EXPECT_EQ(scenario.harness.selection_start, 9u);
+    EXPECT(scenario.top_row_is_highlighted());
+    EXPECT_EQ(scenario.return_destination(), "http://localhost:8792/"sv);
+    EXPECT_EQ(scenario.rows_for("localhost"sv), 1u);
+
+    // Deleting the completion leaves the address as typed, which is where Return goes then.
+    scenario.backspace();
+    EXPECT_EQ(scenario.harness.display_text, "localhost"sv);
+    EXPECT(scenario.top_row_is_highlighted());
+    EXPECT_EQ(scenario.top_row().source, AutocompleteSuggestionSource::LiteralURL);
+    EXPECT_EQ(scenario.return_destination(), "localhost"sv);
+
+    scenario.type(":8"sv);
+    EXPECT_EQ(scenario.harness.display_text, "localhost:8792"sv);
+    EXPECT_EQ(scenario.harness.selection_start, 11u);
+    EXPECT_EQ(scenario.return_destination(), "http://localhost:8792/"sv);
+}
+
+TEST_CASE(scenario_a_typed_address_followed_by_a_space_goes_to_that_address)
+{
+    ScenarioProfile profile;
+    profile.visit("http://localhost:8792/"sv, "Local server"sv, 3);
+    Scenario scenario(move(profile));
+    scenario.type("localhost "sv);
+
+    EXPECT_EQ(scenario.harness.display_text, "localhost "sv);
+    EXPECT(scenario.top_row_is_highlighted());
+    EXPECT_EQ(scenario.top_row().source, AutocompleteSuggestionSource::LiteralURL);
+    EXPECT_EQ(scenario.return_destination(), "localhost "sv);
+}
+
 TEST_CASE(scenario_typing_a_visited_site_completes_it_with_its_favicon)
 {
     Scenario scenario(reddit_profile());
@@ -2289,6 +2390,62 @@ TEST_CASE(escape_closes_a_popup_that_shows_older_rows)
     EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
     EXPECT(!harness.shown_popup.is_visible);
     EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::EndEditing);
+}
+
+TEST_CASE(retained_extension_row_keeps_its_load_identity)
+{
+    Harness harness;
+    Optional<u64> accepted_load_serial;
+    harness.provider->on_accept_extension_input = [&](String const&, Optional<u64> load_serial) {
+        accepted_load_serial = load_serial;
+        return true;
+    };
+    harness.begin_editing("books"sv);
+    harness.press_key(' ');
+    auto suggestion = row(AutocompleteSuggestionSource::Extension, "books "sv);
+    suggestion.is_verbatim = true;
+    suggestion.extension_load_serial = 42;
+    harness.provider->deliver({ move(suggestion) });
+
+    EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
+    EXPECT(harness.omnibox.select_next_suggestion());
+    harness.omnibox.suggestion_clicked(0);
+    EXPECT_EQ(accepted_load_serial, 42u);
+    EXPECT(harness.commits.is_empty());
+}
+
+TEST_CASE(escape_then_return_keeps_the_extension_that_claimed_the_text)
+{
+    Harness harness;
+    size_t accepted_count = 0;
+    String accepted_text;
+    Optional<u64> accepted_load_serial;
+    harness.provider->on_accept_extension_input = [&](String const& text, Optional<u64> load_serial) {
+        ++accepted_count;
+        accepted_text = text;
+        accepted_load_serial = load_serial;
+        return true;
+    };
+    harness.begin_editing("books"sv);
+    harness.press_key(' ');
+    auto suggestion = row(AutocompleteSuggestionSource::Extension, "books "sv);
+    suggestion.is_verbatim = true;
+    suggestion.extension_load_serial = 42;
+    harness.provider->deliver({ move(suggestion) });
+
+    EXPECT_EQ(harness.omnibox.escape_pressed(), Omnibox::EscapeAction::ClosedPopup);
+    harness.omnibox.return_pressed();
+    EXPECT_EQ(accepted_count, 1u);
+    EXPECT_EQ(accepted_text, "books "sv);
+    EXPECT_EQ(accepted_load_serial, 42u);
+    EXPECT(harness.commits.is_empty());
+
+    harness.press_key('x');
+    harness.omnibox.return_pressed();
+    EXPECT_EQ(accepted_count, 2u);
+    EXPECT_EQ(accepted_text, "books x"sv);
+    EXPECT(!accepted_load_serial.has_value());
+    EXPECT(harness.commits.is_empty());
 }
 
 TEST_CASE(completion_and_preview_show_the_decoded_address)

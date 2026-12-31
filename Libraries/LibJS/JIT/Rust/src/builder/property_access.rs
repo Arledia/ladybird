@@ -121,13 +121,10 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         node
     }
 
-    /// `value`, refined: known to be an object, or the code exits. Objects
-    /// the code allocated need no check.
+    /// `value`, refined: known to be an object, or the code exits.
+    /// Allocations and object constants need no check.
     pub(super) fn check_object(&mut self, value: NodeId) -> NodeId {
-        if matches!(
-            self.graph.node(self.graph.unrefined(value)).op,
-            Op::AllocateObject { .. } | Op::AllocateArray { .. } | Op::AllocateFunction { .. }
-        ) {
+        if self.graph.known_tag(value) == Some(value::OBJECT_TAG) {
             return value;
         }
         self.emit_checked(Op::CheckObject, &[value], None)
@@ -135,6 +132,16 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
 
     /// `object`, refined: known to have one of `shapes`, or the code exits.
     pub(super) fn check_shapes(&mut self, object: NodeId, shapes: &[ShapeCheck]) -> NodeId {
+        if let Some(bits) = self.graph.constant_value(object)
+            && let Some(&known) = self.constant_shapes.get(&bits)
+            && shapes
+                .iter()
+                .any(|shape| shape.shape == known && shape.dictionary_generation.is_none())
+        {
+            self.embed(known);
+            self.assume(Dependency::StableShape(known));
+            return object;
+        }
         for shape in shapes {
             self.embed(shape.shape);
         }
@@ -441,25 +448,36 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         if !same_length_getter || !gates.into_iter().all(|kind| self.may_speculate(kind)) {
             return Ok(false);
         }
-        let mut slow_paths = self.start_slow_paths(Some(Repr::Tagged))?;
-        // NB: Exiting instead of running the slow path keeps loops bounded by the length free of code that may
-        //     change what they read.
-        self.exit_instead_of_slow_path(&mut slow_paths);
+        // A check can move out of a loop bounded by the length. Keep the
+        // slow path for sites which have needed the getter before.
+        let mut slow_paths = if self.may_speculate(ExitKind::SlowPath) {
+            None
+        } else {
+            Some(self.start_slow_paths(Some(Repr::Tagged))?)
+        };
         let (object, checked_getter) = self.check_accessor_call(base, entries, AccessorPart::Getter)?;
         debug_assert!(checked_getter.is_none(), "all entries have the same checked getter");
         let typed_array = self.emit_checked(Op::CheckTypedArray, &[object], Some(Repr::Tagged));
         let address = self.cell_address(typed_array);
         let length = self.emit(Op::LoadTypedArrayLength, &[address], Some(Repr::Int32));
-        let zero = self.int32_constant(0);
-        let length = self.branch_to_slow_path(
-            &mut slow_paths,
-            BranchCondition::Int32(Comparison::GreaterThan),
-            &[length, zero],
-            true,
-        );
-        let length = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
-        let result = self.join_slow_paths(slow_paths, Some(length));
-        self.write(dst, result.expect("GetLength has a value"))?;
+        let length = if let Some(paths) = &mut slow_paths {
+            let zero = self.int32_constant(0);
+            self.branch_to_slow_path(
+                paths,
+                BranchCondition::Int32(Comparison::GreaterThan),
+                &[length, zero],
+                true,
+            )
+        } else {
+            self.emit_checked(Op::CheckTypedArrayLength, &[length], Some(Repr::Int32))
+        };
+        let mut result = self.emit(Op::BoxInt32, &[length], Some(Repr::Tagged));
+        if let Some(paths) = slow_paths {
+            result = self
+                .join_slow_paths(paths, Some(result))
+                .expect("GetLength has a value");
+        }
+        self.write(dst, result)?;
         Ok(true)
     }
 
@@ -1283,7 +1301,15 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let Some((expected, cell)) = entries[0].key else {
             return Ok(None);
         };
-        if entries.iter().any(|entry| entry.key != entries[0].key) || !self.may_speculate(ExitKind::UnexpectedValue) {
+        if entries.iter().any(|entry| entry.key != entries[0].key) {
+            return Ok(None);
+        }
+        // Inlining an exact function fixes its private environment. A
+        // closure check only fixes the shared function data.
+        if self.function.inline.as_ref().is_some_and(|call| call.closure.is_none()) {
+            return Ok((self.function.executable.private_environment == Some(cell)).then_some((entries, None)));
+        }
+        if !self.may_speculate(ExitKind::UnexpectedValue) {
             return Ok(None);
         }
         let environment = self.frame_field(FrameField::PrivateEnvironment)?;

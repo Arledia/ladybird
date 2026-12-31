@@ -122,7 +122,11 @@ impl fmt::Display for ConditionText {
             BranchCondition::OrdinaryIsExtensible => "OrdinaryIsExtensible",
             BranchCondition::HtmlDdaObject => "HtmlDdaObject",
             BranchCondition::HoleFillableArray => "HoleFillableArray",
-            BranchCondition::ArrayIterator => "ArrayIterator",
+            BranchCondition::ArrayIterator(kind) => match kind {
+                libjs_abi::PropertyKind::Value => "ArrayIterator",
+                libjs_abi::PropertyKind::Key => "ArrayKeyIterator",
+                libjs_abi::PropertyKind::KeyAndValue => "ArrayEntryIterator",
+            },
             BranchCondition::ProxyObject => "ProxyObject",
             BranchCondition::Date => "Date",
             BranchCondition::DataView => "DataView",
@@ -145,6 +149,7 @@ impl fmt::Display for ConditionText {
             BranchCondition::TaggedEquals { equal: false } => "TaggedNotEquals",
             BranchCondition::Int32Value => "Int32Value",
             BranchCondition::Int32OrBoolean => "Int32OrBoolean",
+            BranchCondition::Int32Payload => "Int32Payload",
             BranchCondition::Double => "Double",
             BranchCondition::String => "String",
             BranchCondition::IdentityComparable => "IdentityComparable",
@@ -413,6 +418,14 @@ fn write_op(f: &mut fmt::Formatter<'_>, layout: &FrameLayout, op: &Op, inputs: &
                 write!(f, " -> {}", BlockName(*block))
             })?;
             f.write_str("]")
+        }
+        Op::Int32Switch { cases, targets } => {
+            inputs.after(f, format_args!("Int32Switch"))?;
+            f.write_str(" [")?;
+            write_joined(f, cases.iter().zip(*targets), |f, (case, block)| {
+                write!(f, "{case} -> {}", BlockName(*block))
+            })?;
+            write!(f, "], {}", BlockName(targets[cases.len()]))
         }
         Op::CallSlowPath {
             opcode,

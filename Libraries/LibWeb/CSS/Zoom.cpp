@@ -5,24 +5,11 @@
  */
 
 #include <LibWeb/CSS/ComputedValues.h>
-#include <LibWeb/CSS/StyleValues/StyleValue.h>
 #include <LibWeb/CSS/Zoom.h>
 #include <LibWeb/DOM/Element.h>
 #include <LibWeb/Layout/Node.h>
 
 namespace Web::CSS {
-
-// https://drafts.csswg.org/css-viewport/#zoom-om
-// Computed style APIs (i.e., all values returned by getComputedStyle()) that are non-auto and non-percentage lengths
-// must be unscaled.
-NonnullRefPtr<StyleValue const> unscaled_by_zoom(PropertyID property_id, NonnullRefPtr<StyleValue const> value, double zoom)
-{
-    if (zoom == 1 || property_id == PropertyID::Zoom)
-        return value;
-    if (auto const* unscaled = StyleValueFFI::rust_style_value_unscaled_by_zoom(value->rust_style_value_data(), zoom))
-        return StyleValue::adopt_rust_style_value_data(unscaled);
-    return value;
-}
 
 // https://drafts.csswg.org/css-viewport/#unscaled
 // The unscaled value of a CSS length relative to an element is the scaled value divided by the element's effective
@@ -44,11 +31,6 @@ double effective_zoom(DOM::Element const& element)
 {
     auto const* inherited_values = element.style_inherited_set_values();
     return inherited_values ? effective_zoom_of(*inherited_values) : 1;
-}
-
-double effective_zoom(Layout::NodeWithStyle const& layout_node)
-{
-    return effective_zoom_of(layout_node.inherited_set_values());
 }
 
 }

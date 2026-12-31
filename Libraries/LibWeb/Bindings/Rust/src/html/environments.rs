@@ -254,7 +254,6 @@ pub(crate) fn run_in_realm_of_world<R>(
     vm: &Vm,
     realm: Gc<Realm>,
     settings: &CppEnvironmentSettingsObject,
-    script_or_module: ScriptOrModule,
     steps: impl FnOnce() -> R,
 ) -> R {
     if settings.realm() == realm {
@@ -262,7 +261,6 @@ pub(crate) fn run_in_realm_of_world<R>(
     }
     let context = OwnedExecutionContext::create(0, 0, 0);
     context.set_realm(Some(realm));
-    context.set_script_or_module(script_or_module);
     vm.push_execution_context(context.as_non_null());
     let result = steps();
     assert_eq!(vm.pop_execution_context(), context.as_non_null());
@@ -309,6 +307,15 @@ pub(crate) fn clean_up_after_running_a_callback(vm: &Vm, settings: &CppEnvironme
         settings.as_ptr(),
         "the settings object is the topmost entry of the backup incumbent settings object stack"
     );
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn web_html_backup_incumbent_settings_object_stack_is_empty() -> bool {
+    let vm = Vm::of_this_thread();
+    agent_data(vm)
+        .backup_incumbent_settings_object_stack
+        .borrow()
+        .is_empty()
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#incumbent-settings-object

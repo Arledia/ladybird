@@ -15,8 +15,8 @@
 
 use crate::css::state_invalidation::invalidate_after_validity_change;
 use crate::dom::dispatch::{CHANGE, EVENT_INIT_BUBBLES, EVENT_INIT_COMPOSED, INPUT, fire_an_event};
-use crate::dom::entry_node::EntryNode;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
+use crate::dom::pre_insert::append;
 use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::shadow_root::remove_shadow_root;
 use ak::Utf16StringUnits;
@@ -24,8 +24,8 @@ use core::ptr::NonNull;
 use std::collections::HashMap;
 
 use crate::css::css_enums;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::dom::bindings::{self, OnMainThread};
 use crate::dom::document::is_fully_active;
 use crate::dom::element::as_element;
@@ -36,8 +36,6 @@ use crate::dom::element_visibility::is_being_rendered;
 use crate::dom::event::EventRef;
 use crate::dom::hooks;
 use crate::dom::hooks::IsSubtreeRoot;
-use crate::dom::hooks::SelectPickerItem;
-use crate::dom::hooks::SelectPickerItemKind;
 use crate::dom::hooks::SelectStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
@@ -46,13 +44,12 @@ use crate::dom::node_interface::replace_all_data;
 use crate::dom::node_interface::string_replace_all;
 use crate::dom::node_objects::create_text;
 use crate::dom::node_ref::NodeRef;
-use crate::dom::pre_insert::PreInsertValidity;
-use crate::dom::pre_insert::pre_insert;
 use crate::dom::remove::remove;
 use crate::dom::remove::remove_all_children;
 use crate::dom::rooted_nodes::with_rooted_nodes;
 use crate::dom::slots;
 use crate::dom::strings::BorrowedString;
+use crate::html::event_loop::task::{TaskSource, queue_an_element_task};
 use crate::html::form_controls::is_disabled_form_control;
 use crate::html::html_element::set_attribute_value;
 use crate::html::key_input::{MOD_CTRL, MOD_SHIFT, MOD_SUPER, editing_host_focus_changed};
@@ -67,6 +64,8 @@ use crate::html::select::SELECT_LIST_BOX_UPDATE_QUEUED;
 use crate::html::select::SELECT_PICKER_UPDATE_QUEUED;
 use crate::html::select::SELECT_USER_VALIDITY;
 use crate::html::select::select_core;
+use crate::html::window_hooks;
+use crate::page::{self, SelectPickerItem, SelectPickerItemKind};
 use crate::stage::MainThread;
 use libwebcommon_rust::infra::character_types::is_ascii_whitespace;
 use libwebcommon_rust::infra::strings::strip_and_collapse_ascii_whitespace;
@@ -97,12 +96,6 @@ fn is_mutable(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool {
     // https://html.spec.whatwg.org/multipage/form-elements.html#the-select-element:concept-fe-mutable
     // A select element that is not disabled is mutable.
     !is_disabled_form_control(main_thread, select)
-}
-
-/// Appends `child`, a node no tree holds, to `parent`, a node of an internal shadow tree.
-pub(crate) fn append(main_thread: &mut MainThread<'_>, parent: NodeRef, child: NodeRef) {
-    let validity = pre_insert(main_thread, child, parent, None, &[child]);
-    debug_assert!(validity == PreInsertValidity::Valid, "the shadow tree takes the node");
 }
 
 /// A new element of the node document of `select`, which creating names `name`.
@@ -532,7 +525,7 @@ pub(crate) fn options_did_change(main_thread: &mut MainThread<'_>, select: NodeR
         && !select::has_flag(select, SELECT_PICKER_UPDATE_QUEUED)
     {
         select::set_flag(select, SELECT_PICKER_UPDATE_QUEUED, true);
-        hooks::select_step(main_thread, select, SelectStep::QueuePickerUpdate);
+        queue_an_element_task(main_thread, select, TaskSource::DOMManipulation, update_picker);
     }
 
     if element_of(&select_core(&select).list_box_element).is_none()
@@ -572,7 +565,7 @@ fn update_list_box(main_thread: &mut MainThread<'_>, select: NodeRef) {
         list_box,
         const { BorrowedString::constant("style") },
         ak::Utf16String::from_utf8(&format!(
-            "block-size: {}em; overflow-x: hidden; overflow-y: auto;",
+            "contain-intrinsic-block-size: {}em;",
             f64::from(rows) * LIST_BOX_ROW_HEIGHT_IN_EM
         )),
     );
@@ -667,7 +660,7 @@ fn set_is_open(main_thread: &mut MainThread<'_>, select: NodeRef, open: bool) {
     }
     hooks::select_step(main_thread, select, SelectStep::ForgetTypeAhead);
     select::set_flag(select, SELECT_IS_OPEN, open);
-    record_element_state_changed(select, FfiStateFact::Open, open);
+    record_element_state_changed(select, StateFact::Open, open);
 }
 
 /// https://html.spec.whatwg.org/multipage/input.html#show-the-picker,-if-applicable
@@ -675,7 +668,7 @@ fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, select: NodeR
     // To show the picker, if applicable for a select element element:
 
     // 1. If element's relevant global object does not have transient activation, then return.
-    if !hooks::select_step(main_thread, select, SelectStep::HasTransientActivation) {
+    if !window_hooks::has_transient_activation(main_thread, select) {
         return;
     }
 
@@ -685,7 +678,7 @@ fn show_the_picker_if_applicable(main_thread: &mut MainThread<'_>, select: NodeR
     }
 
     // 3. Consume user activation given element's relevant global object.
-    hooks::select_step(main_thread, select, SelectStep::ConsumeUserActivation);
+    window_hooks::consume_user_activation(main_thread, select);
 
     // 4. If element does not support a picker, then return.
     // NB: Select elements always support a picker.
@@ -734,8 +727,8 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
             selected: option::selectedness(option),
             disabled: option::is_disabled(main_thread, option),
             id: u32::try_from(index + 1).unwrap_or(u32::MAX),
-            label: collapsed_label(main_thread, option).into_raw(),
-            value: option::value(main_thread, option).into_raw(),
+            label: collapsed_label(main_thread, option),
+            value: option::value(main_thread, option),
         });
     };
     let empty_item = |kind: SelectPickerItemKind, label: ak::Utf16String| SelectPickerItem {
@@ -743,8 +736,8 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
         selected: false,
         disabled: false,
         id: 0,
-        label: label.into_raw(),
-        value: ak::Utf16String::default().into_raw(),
+        label,
+        value: ak::Utf16String::default(),
     };
     for child in select.children() {
         let hidden = has_attribute_named(main_thread, child, ak::fly_string_raw!("hidden"));
@@ -776,7 +769,7 @@ fn request_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> bool
         }
     }
 
-    hooks::request_select_dropdown(main_thread, select, &items)
+    (page::hooks().request_select_dropdown)(select.cell(), items)
 }
 
 /// Closes the drop-down box of `select`, where it's open, without a choice.
@@ -786,7 +779,7 @@ fn close_the_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
     }
     set_is_open(main_thread, select, false);
     select_core(&select).picker_options.clear();
-    hooks::close_select_dropdown(main_thread, select);
+    (page::hooks().close_select_dropdown)(select.cell());
 }
 
 /// The removing steps of select elements.
@@ -823,7 +816,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 
     // 2. If this's relevant settings object's origin is not same origin with this's relevant settings object's
     //    top-level origin, and this is a select element, then throw a "SecurityError" DOMException.
-    if !hooks::select_step(main_thread, select, SelectStep::IsSameOriginWithTopLevelOrigin) {
+    if !window_hooks::is_same_origin_with_top_level_origin(main_thread, select) {
         return Err(ShowPickerException {
             name: "SecurityError",
             message: "Cross origin pickers are not allowed",
@@ -832,7 +825,7 @@ pub(crate) fn show_picker(main_thread: &mut MainThread<'_>, select: NodeRef) -> 
 
     // 3. If this's relevant global object does not have transient activation, then throw a "NotAllowedError"
     //    DOMException.
-    if !hooks::select_step(main_thread, select, SelectStep::HasTransientActivation) {
+    if !window_hooks::has_transient_activation(main_thread, select) {
         return Err(ShowPickerException {
             name: "NotAllowedError",
             message: "Too long since user activation to show picker",
@@ -956,7 +949,6 @@ fn choose_list_box_row(main_thread: &mut MainThread<'_>, select: NodeRef, index:
         core.list_box_focus_index.set(list_box_index(Some(index)));
         let chosen = core.list_box_options.get(index);
         scroll_element_into_view(
-            main_thread,
             chosen,
             ScrollIntoViewAlignment::Nearest,
             ScrollIntoViewAlignment::Nearest,
@@ -1273,20 +1265,18 @@ pub(crate) fn handle_key(
     types_a_character && type_ahead(main_thread, select, code_point)
 }
 
-/// Sends the items of the open drop-down box of `select` again, as the task that SelectStep::QueuePickerUpdate queues.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_html_select_update_picker(select: EntryNode<'_>) {
-    let (mut main_thread, select) = select.enter();
+/// Sends the items of the open drop-down box of `select` again.
+fn update_picker(main_thread: &mut MainThread<'_>, select: NodeRef) {
     select::set_flag(select, SELECT_PICKER_UPDATE_QUEUED, false);
-    if !select::has_flag(select, SELECT_IS_OPEN) || select::renders_as_list_box(&main_thread, select) {
+    if !select::has_flag(select, SELECT_IS_OPEN) || select::renders_as_list_box(main_thread, select) {
         return;
     }
     // A select moved to a document that isn't shown has no picker to update.
     if !is_fully_active(select.document()) {
-        close_the_picker(&mut main_thread, select);
+        close_the_picker(main_thread, select);
         return;
     }
-    request_the_picker(&mut main_thread, select);
+    request_the_picker(main_thread, select);
 }
 
 /// The children changed steps of select elements.

@@ -97,33 +97,18 @@ static_assert(sizeof(Gfx::IntRect) == 4 * sizeof(int));
 extern "C" {
 
 // What the Rust implementation asks of LibWeb, declared in Bindings/Rust/src/canvas_2d/canvas.rs.
-void web_canvas_2d_canvas_did_change_content(void* canvas);
-void web_canvas_2d_canvas_did_create_backing_storage(void* canvas);
 bool web_canvas_2d_create_transport(EnvironmentSettingsObject&, Compositor::CompositorHost::Canvas2DTransport* out_transport);
-void web_canvas_2d_canvas_update_style_for_font(void* canvas);
 void web_canvas_2d_canvas_font_environment(void* canvas, bool update_layout, CanvasFontEnvironment&);
 void web_canvas_2d_canvas_environment(void* canvas, bool with_color_style, double* out_viewport_width, double* out_viewport_height, CSS::StyleValueFFI::FfiColorResolutionStyle* out_color_style);
-void web_canvas_2d_canvas_update_style_for_filter(void* canvas);
 Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_row, size_t pitch, i32 width, i32 height, u8 color_space);
 void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind, ImageSourceFactsWanted, ImageSourceFacts* out_facts);
 Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasImageSourceKind, i32 raster_width, i32 raster_height, bool premultiply_alpha, bool* out_rasterized);
-Compositor::RustFFI::ActiveVideoSink const* web_canvas_2d_video_sink_to_capture(void* source);
 bool web_canvas_2d_video_transport(void* source, Compositor::CompositorHost::Canvas2DTransport* out_transport);
 }
 
 static HTMLCanvasElement& canvas_from(void* canvas)
 {
     return *static_cast<HTMLCanvasElement*>(static_cast<GC::Cell*>(canvas));
-}
-
-void web_canvas_2d_canvas_did_change_content(void* canvas)
-{
-    canvas_content_changed(canvas_from(canvas));
-}
-
-void web_canvas_2d_canvas_did_create_backing_storage(void* canvas)
-{
-    did_create_canvas_backing_storage(canvas_from(canvas));
 }
 
 static bool transport_for(Page& page, Compositor::CompositorHost::Canvas2DTransport* out_transport)
@@ -140,19 +125,6 @@ static bool transport_for(Page& page, Compositor::CompositorHost::Canvas2DTransp
 bool web_canvas_2d_create_transport(EnvironmentSettingsObject& settings_object, Compositor::CompositorHost::Canvas2DTransport* out_transport)
 {
     return transport_for(settings_object.page(), out_transport);
-}
-
-// NB: A style sheet loads and unloads its fonts when it is added, removed, enabled or disabled, but a change of what
-//     its media queries match waits for the next style update. An @font-face rule inside an @media rule can come or go
-//     there, so the font environment generation of a canvas element is current only after that update.
-void web_canvas_2d_canvas_update_style_for_font(void* canvas)
-{
-    auto& canvas_element = canvas_from(canvas);
-    auto& document = canvas_element.document();
-    if (!document.needs_media_rule_evaluation())
-        return;
-    Layout::ForcedReadScope read { document };
-    document.update_style_for_element(DOM::AbstractElement { canvas_element }, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
 }
 
 // What the font of a context inherits, with the style of a canvas element, which its lengths resolve against, brought up to
@@ -209,11 +181,6 @@ void web_canvas_2d_canvas_environment(void* canvas, bool with_color_style, doubl
         canvas_element.document().update_style_for_element(canvas_element, DOM::Document::StyleUpdateMode::OnlyIfNeeded);
         *out_color_style = CSS::ColorResolutionStyle::for_element(canvas_element).to_ffi();
     }
-}
-
-void web_canvas_2d_canvas_update_style_for_filter(void* canvas)
-{
-    canvas_from(canvas).document().update_style();
 }
 
 Gfx::DecodedImageFrame* web_canvas_2d_image_frame_from_pixels(u8 const* first_row, size_t pitch, i32 width, i32 height, u8 color_space)
@@ -275,8 +242,8 @@ void web_canvas_2d_image_source_facts(void* source, CanvasImageSourceKind kind, 
         auto& video = as<HTMLVideoElement>(cell);
         facts.ready_state = to_underlying(media_ready_state(video));
         facts.is_cors_cross_origin = media_data_is_cors_cross_origin(video);
-        facts.width = video_width(video);
-        facts.height = video_height(video);
+        facts.width = DOM::RustFFI::rust_html_video_element_width(&video);
+        facts.height = DOM::RustFFI::rust_html_video_element_height(&video);
         return;
     }
     }
@@ -313,11 +280,6 @@ Gfx::DecodedImageFrame* web_canvas_2d_image_source_frame(void* source, CanvasIma
     if (!frame.has_value())
         return nullptr;
     return new Gfx::DecodedImageFrame { frame.release_value() };
-}
-
-Compositor::RustFFI::ActiveVideoSink const* web_canvas_2d_video_sink_to_capture(void* source)
-{
-    return video_sink_to_capture(as<HTMLVideoElement>(*static_cast<GC::Cell*>(source)));
 }
 
 bool web_canvas_2d_video_transport(void* source, Compositor::CompositorHost::Canvas2DTransport* out_transport)

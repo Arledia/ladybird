@@ -25,7 +25,6 @@
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Page/Pointers.h>
 #include <LibWeb/Painting/Forward.h>
-#include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWebCommon/Clipboard/SystemClipboard.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/Page/EventResult.h>
@@ -45,9 +44,7 @@ enum class EventHandlerStep : uint8_t;
 enum class EventResult : uint8_t;
 enum class InputEventsTargetMovement : uint8_t;
 enum class InputType : uint8_t;
-enum class KeyScroll : uint8_t;
 enum class SelectedContentsCopy : uint8_t;
-enum class KeyboardActivationStep : uint8_t;
 
 }
 
@@ -139,7 +136,7 @@ public:
 
     bool is_handling_mouse_selection() const { return mouse_state().is_selecting; }
 
-    SelectionDragForLanes selection_drag_for_lanes() const;
+    void read_selection_drag_for_lanes(Layout::RustFFI::SelectionDragForLanes&) const;
 
     void reset_mouse_input_tracking(Badge<Page>);
     void end_primary_press(Badge<Page>);

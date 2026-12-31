@@ -707,7 +707,9 @@ void run_main_fetch_parallel_steps(Engine::MainFetchInput input, NonnullRefPtr<E
             internal_response->set_navigation_timing_allow_values_list(request->navigation_timing_allow_values_list());
 
         // 19. If request’s timing allow failed flag is unset, then set internalResponse’s timing allow passed flag.
-        if (!request->timing_allow_failed())
+        // AD-HOC: A preloaded response has the flag if it passed the check for the request that it was fetched for. This
+        //         one was never checked.
+        if (!request->timing_allow_failed() && !fetch_params->preloaded_response_candidate().has<NonnullRefPtr<Infrastructure::Response>>())
             internal_response->set_timing_allow_passed(true);
 
         // 20. If response is not a network error and any of the following returns blocked
@@ -2444,7 +2446,7 @@ NonnullRefPtr<PendingResponse> http_network_or_cache_fetch(Infrastructure::Fetch
 
         // 23. Run the WebDriver BiDi before request sent steps with request.
         // AD-HOC: Their update of the request's headers applies to httpRequest, which is the request Fetch sends.
-        update_request_headers_for_webdriver_bidi(*http_fetch_params);
+        update_request_headers_for_webdriver_bidi(http_fetch_params->engine_record()->network_activity_observers(), *http_request);
         if (can_wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent)) {
             auto returned_pending_response = PendingResponse::create(fetch_params);
             wait_at_network_phase(*http_fetch_params, Engine::NetworkPhase::BeforeRequestSent, nullptr, request, [fetch_params = NonnullRefPtr { fetch_params }, http_fetch_params, stored_response, http_cache, is_authentication_fetch, is_new_connection_fetch, include_credentials, returned_pending_response](Engine::NetworkDecision const& decision, RefPtr<Infrastructure::Response> continued_response) {
@@ -2714,14 +2716,7 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     // NB: The value only narrows what RequestServer does, so it is fine that it comes from this process.
     auto body_can_be_sent_again = request->body().has<Empty>() || request->body().get<Infrastructure::FetchBody>().source().has_value();
     load_request.set_allows_http_authentication(include_credentials == HTTP::Cookie::IncludeCredentials::Yes && may_ask_for_credentials(*request) && body_can_be_sent_again);
-    auto same_site_context = request->same_site_context();
-    // AD-HOC: A request of script (no destination) to a URL that the embedder treats as same-origin for request's
-    //         origin is same-site. main_fetch() keeps its response tainting "basic" only while every URL of its redirect
-    //         chain is such a URL. The embedder checks this claim again.
-    if (!request->destination().has_value() && request->origin().has<URL::Origin>()
-        && request_reads_url_as_of_origin(*request, request->origin().get<URL::Origin>(), request->current_url()))
-        same_site_context.status = HTTP::Cookie::SameSiteStatus::SameSite;
-    load_request.set_same_site_context(same_site_context);
+    load_request.set_same_site_context(request->same_site_context());
     load_request.set_initiator_type(request->initiator_type());
     load_request.set_destination(request->destination());
     load_request.set_request_mode(request->mode());
@@ -2740,7 +2735,16 @@ NonnullRefPtr<PendingResponse> nonstandard_resource_loader_file_or_http_network_
     // NB: The document of a navigation is the one that started it, not the one that it navigates to.
     if (auto const& client = request->client_snapshot())
         load_request.set_web_request_document_url(client->web_request_document_url);
-    load_request.set_network_isolation_key(Infrastructure::determine_the_network_partition_key(*request));
+    auto network_isolation_key = Infrastructure::determine_the_network_partition_key(*request);
+    // AD-HOC: A request of script (no destination) to a URL that the embedder treats as same-origin for request's
+    //         origin is same-site, unless its client is in a frame of another site. main_fetch() keeps its response
+    //         tainting "basic" only while every URL of its redirect chain is such a URL. The embedder checks this again.
+    load_request.set_uses_host_permission(include_credentials == HTTP::Cookie::IncludeCredentials::Yes
+        && !request->destination().has_value() && request->origin().has<URL::Origin>()
+        && request_reads_url_as_of_origin(*request, request->origin().get<URL::Origin>(), request->current_url())
+        && network_isolation_key.has_value() && !network_isolation_key->has_cross_site_ancestor
+        && network_isolation_key->frame_site == network_isolation_key->top_level_site);
+    load_request.set_network_isolation_key(move(network_isolation_key));
     if (auto const* entry = request->authentication().get_pointer<Infrastructure::Request::AuthenticationEntry>())
         load_request.set_authentication_entry_id(entry->id);
 
@@ -3535,7 +3539,12 @@ void evict_http_memory_cache_entries_over_limits()
 
 void clear_http_memory_cache_entries()
 {
-    RustFFI::fetch_http_cache_clear();
+    RustFFI::fetch_http_cache_clear(false);
+}
+
+void clear_website_http_memory_cache_entries()
+{
+    RustFFI::fetch_http_cache_clear(true);
 }
 
 }

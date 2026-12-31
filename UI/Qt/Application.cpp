@@ -423,6 +423,11 @@ public:
         auto const event_type = event->type();
 
         switch (event_type) {
+        case QEvent::ApplicationPaletteChange:
+            // Qt can change the palette without reporting a new color scheme. Recompute the
+            // colors a theme left to us before the widgets pick them up.
+            Theme::refresh_extension_colors();
+            break;
         case QEvent::FileOpen: {
             if (!application.on_open_file)
                 break;
@@ -1249,15 +1254,31 @@ void Application::initialize_platform_actions(PageOptions const& options)
 }
 
 #if defined(AK_OS_WINDOWS)
-// Windows 11 draws its own interface with Segoe UI Variable, but still reports Segoe UI as the font for messages, which is
-// the one Qt takes. A font that the user or the language of the system chose stays.
-static void use_windows_11_interface_font()
+// Windows reports Segoe UI as the font for messages, which is the one Qt takes. Adjust how Qt draws it, or replace it
+// with the font that Windows 11 draws its own interface with. A font that the user or the language of the system chose
+// stays.
+static void adjust_interface_font()
 {
     auto font = QApplication::font();
-    auto const family = QStringLiteral("Segoe UI Variable Text");
-    if (font.family() != QStringLiteral("Segoe UI") || !QFontDatabase::hasFamily(family))
+    if (font.family() != QStringLiteral("Segoe UI"))
         return;
-    font.setFamily(family);
+
+    if (qFuzzyCompare(qApp->devicePixelRatio(), 1.0)) {
+        // At a scale of 100%, Qt draws small text in the classic GDI mode by default, which rounds the advance of each
+        // glyph to whole pixels. That pushes letters into each other, such as the dot of an "i" into the hook of an "f"
+        // before it. Hint only vertically to keep the advances of the font. Qt already does so for small text at other
+        // scales.
+        //
+        // Note that Segoe UI Variable is not used at this scale, as its hints place the dot of an "i" a pixel above the
+        // "f" at the size of the address field.
+        font.setHintingPreference(QFont::PreferVerticalHinting);
+    } else if (auto const family = QStringLiteral("Segoe UI Variable"); QFontDatabase::hasFamily(family)) {
+        // The optical size is that of the "Segoe UI Variable Text" family. Qt only finds the regular and bold weights
+        // in that family, and would draw semibold text in bold.
+        font.setFamily(family);
+        font.setVariableAxis(QFont::Tag("opsz"), 10.5f);
+    }
+
     QApplication::setFont(font);
 }
 #endif
@@ -1279,7 +1300,7 @@ void Application::will_create_event_loop(Main::Arguments& arguments)
 #endif
     m_application = make<LadybirdQApplication>(arguments);
 #if defined(AK_OS_WINDOWS)
-    use_windows_11_interface_font();
+    adjust_interface_font();
 #endif
     // NB: Qt names the application after its executable by default, but accessibility tools and window managers know
     //     it by this name.
@@ -1449,10 +1470,12 @@ BrowserWindow& Application::new_window(Vector<URL::URL> const& initial_urls, Win
     window->for_each_tab([&](Tab& tab) {
         if (initial_url_index >= initial_urls.size())
             return;
+        auto const& url = initial_urls[initial_url_index];
+        window->tab_widget().prepare_hidden_tab_for(tab, url);
         if (initial_url_index++ == 0 && initial_navigation.has_value())
             tab.view().load(initial_navigation.release_value());
         else
-            tab.navigate(initial_urls[initial_url_index - 1]);
+            tab.navigate(url);
     });
     if (arrange)
         arrange(*window);
@@ -1480,7 +1503,7 @@ static void show_in_front(HubWindow& window, WindowConfiguration const& configur
     widget.raise();
 }
 
-void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window)
+void Application::present_window(BrowserWindow& window, WindowConfiguration const& configuration, ShowWindow show_window, RestoredSessionWindow const* restored)
 {
     set_active_window(window);
     QObject::connect(&window, &QObject::destroyed, m_application.ptr(), [this, window = &window] {
@@ -1489,6 +1512,8 @@ void Application::present_window(BrowserWindow& window, WindowConfiguration cons
     });
 
     window.set_window_rect(configuration.x, configuration.y, configuration.width, configuration.height);
+    if (restored)
+        window.restore_tabs(restored->tabs, restored->active_tab_index);
     if (show_window == ShowWindow::Yes) {
         show_in_front(window, configuration);
 
@@ -1645,27 +1670,30 @@ SessionStore& Application::session_store(WebView::IsPrivate is_private)
     return *s_the->m_private_session_store;
 }
 
-void Application::did_clear_history_since(UnixDateTime since)
+bool Application::clear_history_since(UnixDateTime since)
 {
-    // NB: Extensions hear which pages went, or for too many, that all did.
-    auto removed = m_history_store->list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
-    m_history_store->remove_entries_accessed_since(since);
-    if (removed.size() > WebView::ExtensionPlaces::max_removed_history_urls) {
+    // If we cannot enumerate the URLs or there are too many, ask extensions to refresh the entire list.
+    auto removed = m_history_store->try_list_entries({}, 0, WebView::ExtensionPlaces::max_removed_history_urls + 1, { .visited_since = since, .with_favicons = false });
+    bool success = m_autocomplete_service->clear_history_since(*m_history_store, since);
+    if (success && (removed.is_error() || removed.value().size() > WebView::ExtensionPlaces::max_removed_history_urls)) {
         HubConnection::the().async_history_pages_removed(true, {});
-    } else if (!removed.is_empty()) {
+    } else if (success && !removed.value().is_empty()) {
         Vector<String> removed_urls;
-        removed_urls.ensure_capacity(removed.size());
-        for (auto& entry : removed)
+        removed_urls.ensure_capacity(removed.value().size());
+        for (auto& entry : removed.value())
             removed_urls.unchecked_append(move(entry.url));
         HubConnection::the().async_history_pages_removed(false, removed_urls);
     }
     for (auto* store : { m_session_store.ptr(), m_private_session_store.ptr() }) {
         if (!store)
             continue;
-        if (auto result = store->remove_entries_accessed_since(since); result.is_error())
+        if (auto result = store->remove_entries_accessed_since(since); result.is_error()) {
             dbgln("Unable to remove closed session entries: {}", result.error());
+            success = false;
+        }
     }
     on_recently_closed_entries_changed();
+    return success;
 }
 
 void Application::quit_for_signal()
@@ -1714,8 +1742,7 @@ BrowserWindow* Application::restore_previous_session(WindowConfiguration const& 
             : (i == plan.size() - 1 ? frontmost_window_configuration : configuration_for_new_window());
 
         auto* window = new BrowserWindow({}, BrowserWindow::IsPopupWindow::No, WebView::IsPrivate::No, {}, restored.window_id);
-        window->restore_tabs(restored.tabs, restored.active_tab_index);
-        present_window(*window, configuration, ShowWindow::Yes);
+        present_window(*window, configuration, ShowWindow::Yes, &restored);
         frontmost_window = window;
     }
     return frontmost_window;
@@ -1943,6 +1970,52 @@ void Application::focus_location_editor()
         tab->focus_location_editor();
 }
 
+static BrowserWindow* source_window_for_closed_tab(Optional<SessionWindowId> source_window_id, WebView::IsPrivate is_private)
+{
+    if (!source_window_id.has_value())
+        return nullptr;
+    for (auto* widget : QApplication::topLevelWidgets()) {
+        auto* window = as_if<BrowserWindow>(widget);
+        if (window && window->is_private() == is_private && window->session_window_id() == source_window_id)
+            return window;
+    }
+    return nullptr;
+}
+
+Optional<Application::RestoredSession> Application::reopen_closed_session_for_extension(RecentlyClosedSessionUnit const& closed)
+{
+    // A window always reopens on its own. A tab prefers its old window if it's still open.
+    BrowserWindow* window = nullptr;
+    if (!closed.was_window) {
+        window = source_window_for_closed_tab(closed.source_window_id, WebView::IsPrivate::No);
+        if (!window)
+            window = non_private_window_if_any();
+        if (window && !window->isVisible())
+            return {};
+    }
+
+    OwnPtr<BrowserWindow> pending;
+    if (!window) {
+        pending = make<BrowserWindow>(Vector<URL::URL> {});
+        window = pending.ptr();
+    }
+
+    auto restored = window->restore_closed_session_for_extension(closed, [&](auto const& geometry) {
+        if (pending) {
+            auto configuration = geometry.has_value() ? window_configuration_for(*geometry) : configuration_for_new_window();
+            present_window(*pending.leak_ptr(), configuration, ShowWindow::Yes);
+        }
+    });
+    if (!restored.has_value()) {
+        if (pending && window->session_window_id().has_value())
+            window->session().window_detached(*window->session_window_id());
+        return {};
+    }
+    if (closed.was_window)
+        return RestoredSession { .window_key = window->hub_window_key() };
+    return RestoredSession { .tab_id = *restored };
+}
+
 Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optional<SessionWindowId> unit_id, ReopenClosedWindow reopen_closed_window)
 {
     auto is_private = target_window ? target_window->is_private() : WebView::IsPrivate::No;
@@ -1957,18 +2030,9 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 
     auto unit = closed_unit.value().release_value();
 
-    auto* window = target_window;
-    bool restoring_to_source_window = false;
-    if (!unit.was_window && unit.source_window_id.has_value()) {
-        for (auto* widget : QApplication::topLevelWidgets()) {
-            auto* candidate = as_if<BrowserWindow>(widget);
-            if (!candidate || candidate->is_private() != is_private || candidate->session_window_id() != unit.source_window_id)
-                continue;
-            window = candidate;
-            restoring_to_source_window = true;
-            break;
-        }
-    }
+    auto* source = unit.was_window ? nullptr : source_window_for_closed_tab(unit.source_window_id, is_private);
+    auto* window = source ? source : target_window;
+    bool restoring_to_source_window = source != nullptr;
     if ((unit.was_window && reopen_closed_window == ReopenClosedWindow::InNewWindow) || !window) {
         auto configuration = unit.geometry.has_value() ? window_configuration_for(*unit.geometry) : configuration_for_new_window();
         window = &new_window({}, configuration, BrowserWindow::IsPopupWindow::No, is_private);
@@ -1989,6 +2053,7 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
             reopened = SessionStore::ReopenedTab { .unit_id = unit.id, .tab_id = *closed_tab.tab_id, .active_url = closed_tab.active_url, .current_used_step_index = closed_tab.current_used_step_index };
         auto batch = window->batch_reports_to_hub();
         auto& tab = window->create_new_tab(Web::HTML::ActivateTab::No, location, { .extension_values = move(closed_tab.extension_values) }, move(reopened));
+        window->tab_widget().prepare_hidden_tab_for(tab, closed_tab.active_url);
         if (next_insertion_index.has_value())
             ++*next_insertion_index;
 
@@ -2016,7 +2081,7 @@ Tab* Application::reopen_recently_closed_tab(BrowserWindow* target_window, Optio
 
     update_reopen_recently_closed_actions();
     if (auto* hub = HubConnection::the_if_connected(); hub && is_private == WebView::IsPrivate::No)
-        hub->async_closed_tabs_changed();
+        hub->async_closed_sessions_changed();
     return tab_to_activate;
 }
 
@@ -2806,6 +2871,7 @@ void Application::open_navigation_in_new_tab(Web::HTML::PreparedNavigationDescri
     }
 
     auto& tab = window->create_new_tab(activate_tab, BrowserWindow::TabLocation::after_current_tab());
+    window->tab_widget().prepare_hidden_tab_for(tab, navigation.url);
     tab.view().load(move(navigation));
 }
 
@@ -3242,8 +3308,8 @@ void Application::show_update_popover(BrowserWindow& window)
     auto text = qformatted("You're on {}.", current_version);
     MessagePopover::Action primary { "Download", open_url(URL::Parser::basic_parse(download_page_url)) };
     if (WebView::updates_from_repository(offer.install_method)) {
-        text = qformatted("You're on {}. Your system's software updater installs it.", current_version);
-        primary = release_notes.release_value();
+        text = qformatted("You're on {}. Your system's software updater can install it, or you can get it from the downloads page.", current_version);
+        primary = go_to_downloads_action();
     }
     if (first_is_one_of(offer.install_method, WebView::InstallMethod::AppImage, WebView::InstallMethod::Installer) && offer.has_artifact)
         primary = { "Install update", [] { Application::the().download_update(); } };
@@ -3808,7 +3874,7 @@ void Application::on_recently_closed_entries_changed() const
     // NB: Only the closed tabs outside private windows are told of, as only those are given to extensions.
     // NB: The Hub may be gone by the time a window or tab closes during shutdown.
     if (auto* hub = HubConnection::the_if_connected())
-        hub->async_closed_tabs_changed();
+        hub->async_closed_sessions_changed();
 }
 
 }

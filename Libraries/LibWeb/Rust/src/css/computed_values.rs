@@ -47,6 +47,7 @@ pub use crate::css::computed_value_types::{
     SurroundValues, TextResetValues, TransformValues,
 };
 use crate::css::computed_value_views::InlineLengthPercentage;
+use crate::css::display::FfiDisplay;
 use crate::css::retained_fly_string::{RetainedUtf16FlyString, RetainedUtf16FlyStringList};
 use crate::css::style_value::retained_list;
 use crate::css::style_value::{RetainedStyleValueData, StyleValueData};
@@ -728,17 +729,11 @@ unsafe fn payload_layout_inputs_equal(group: usize, a: *const c_void, b: *const 
     })
 }
 
-/// Whether `style` gives a float a shape-outside that is a gradient.
+/// Whether `style` gives a float a shape-outside that is a gradient or an image() of a color.
 pub(crate) fn has_gradient_float_shape(style: crate::css::computed_value_views::ComputedValuesView<'_>) -> bool {
     style.float_() != crate::css::css_enums::float::NONE
-        && crate::painting::style_queries::handle_value(&style.misc_layout().shape_outside).is_some_and(|value| {
-            matches!(
-                value,
-                crate::css::style_value::StyleValueData::LinearGradient(_)
-                    | crate::css::style_value::StyleValueData::ConicGradient(_)
-                    | crate::css::style_value::StyleValueData::RadialGradient(_)
-            )
-        })
+        && crate::painting::style_queries::handle_value(&style.misc_layout().shape_outside)
+            .is_some_and(crate::css::style_value::StyleValueData::is_generated_image)
 }
 
 /// Whether two records' group payloads hold the same values that layout reads (see [`StyleGroupLayoutInputs`]), so a
@@ -4168,9 +4163,11 @@ impl GroupValueFacts {
             && self.origin_facts == other.origin_facts
             && (same_recorded_values
                 || (mine.len() == theirs.len()
-                    && mine.iter().all(|held| {
-                        theirs
-                            .iter()
+                    && mine.iter().enumerate().all(|(index, held)| {
+                        // OPTIMIZATION: Both mostly hold their values in the same order, so the search starts there.
+                        let (before, from) = theirs.split_at(index);
+                        from.iter()
+                            .chain(before)
                             .find(|other| other.property == held.property)
                             .is_some_and(|other| retained_style_values_equal(&held.value, &other.value))
                     })))
@@ -5827,7 +5824,6 @@ impl BoxValues {
         use crate::css::css_enums::{
             baseline_source, field_sizing, resize, text_box_trim, text_overflow, vertical_align,
         };
-        use crate::css::display::FfiDisplay;
 
         Self {
             display: FfiDisplay::inline(),
@@ -6332,6 +6328,11 @@ impl ContentValues {
             matches!(item.data(), StyleValueData::Counter(counter) if counter.counter_name.units() == crate::layout::counters::LIST_ITEM_COUNTER_NAME)
         })
     }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rust_display_to_string(display: FfiDisplay) -> usize {
+    crate::css::serialize::display_to_string(display).into_raw()
 }
 
 /// https://drafts.csswg.org/css-fonts/#first-available-font

@@ -6,6 +6,7 @@
 
 use super::syntax_parser::ParsedStyleSheet;
 use super::value_parser::{FfiValueParsingContext, ParseContext, RandomFunctionIndex};
+use crate::css::css_string::CssString;
 use crate::css::css_tokenizer::TokenizerInput;
 use crate::css::ffi_support::FfiUtf16View;
 use crate::css::style::kept_past_release::KeptPastRelease;
@@ -25,9 +26,9 @@ struct ValueContextKey {
 
 #[derive(PartialEq, Eq, Hash)]
 struct ParsingInputs {
-    flags: [bool; 5],
+    flags: [bool; 6],
     value_contexts: Vec<ValueContextKey>,
-    declared_namespaces: Vec<Box<[u16]>>,
+    declared_namespaces: Vec<(CssString, CssString)>,
     random_function_index: Option<usize>,
 }
 
@@ -89,6 +90,7 @@ impl ContextKey {
             is_substituted_value,
             contains_attr_tainted_values,
             is_ua_style_sheet,
+            is_content_blocker,
             value_contexts: borrowed_value_contexts,
             declared_namespaces,
             // NB: The document URL only determines the site partition.
@@ -113,8 +115,7 @@ impl ContextKey {
         }
         let declared_namespaces = declared_namespaces
             .into_iter()
-            .flat_map(|namespaces| namespaces.prefixes.iter())
-            .map(|namespace| namespace.units().into())
+            .flat_map(|namespaces| namespaces.prefixes.iter().cloned().zip(namespaces.uris.iter().cloned()))
             .collect();
         Some(Self {
             inputs: ParsingInputs {
@@ -124,6 +125,7 @@ impl ContextKey {
                     is_substituted_value,
                     contains_attr_tainted_values,
                     is_ua_style_sheet,
+                    is_content_blocker,
                 ],
                 value_contexts,
                 declared_namespaces,
@@ -451,6 +453,24 @@ mod tests {
     }
 
     #[test]
+    fn a_prefix_bound_to_another_uri_needs_a_different_parse() {
+        let parse = |uri: &str| {
+            let namespaces = crate::css::rule::NativeNamespaceContext {
+                prefixes: Box::new([CssString::from(vec![u16::from(b'p')])]),
+                uris: Box::new([CssString::from(uri.encode_utf16().collect::<Vec<_>>())]),
+            };
+            let context = ParseContext {
+                declared_namespaces: Some(&namespaces),
+                ..Default::default()
+            };
+            let source: Vec<_> = "p|item { color: red }".encode_utf16().collect();
+            crate::css::parser::syntax_parser::parse_shared_stylesheet(TokenizerInput::Utf16(&source), Some(&context))
+        };
+        let first = parse("urn:first");
+        assert!(!Arc::ptr_eq(&first, &parse("urn:second")));
+    }
+
+    #[test]
     fn a_page_of_the_same_site_finds_a_parse_no_document_holds_and_another_sites_does_not() {
         let source = ".kept-past-release { width: 11.75px }";
         let first = parsed_for_document(source, "https://one.example/a");
@@ -466,6 +486,26 @@ mod tests {
         // While a document holds a parse, any document finds it, as a frame of another site does.
         let frame = parsed_for_document(source, "https://third.example/a");
         assert!(Arc::ptr_eq(&frame, &other_site));
+    }
+
+    #[test]
+    fn only_the_content_blocker_can_parse_text_selectors() {
+        use crate::css::parser::syntax_parser::parse_shared_stylesheet;
+        for first in [true, false] {
+            let source = format!(r#".card-{first}:has-text("Ad") {{ display: none }} .other {{ display: block }}"#);
+            let units: Vec<_> = source.encode_utf16().collect();
+            let parse = |is_content_blocker| {
+                let context = ParseContext {
+                    is_content_blocker,
+                    ..Default::default()
+                };
+                parse_shared_stylesheet(TokenizerInput::Utf16(&units), Some(&context))
+            };
+            let one = parse(first);
+            let two = parse(!first);
+            assert_eq!(one.native_roots.len(), 1 + usize::from(first));
+            assert_eq!(two.native_roots.len(), 1 + usize::from(!first));
+        }
     }
 
     #[test]

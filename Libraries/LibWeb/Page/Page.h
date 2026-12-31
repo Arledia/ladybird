@@ -58,11 +58,9 @@
 #include <LibWeb/HTML/SessionHistoryEntry.h>
 #include <LibWeb/HTML/StructuredSerialize.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/Loader/FileRequest.h>
 #include <LibWeb/MediaClient/Forward.h>
 #include <LibWeb/Page/PageCursor.h>
-#include <LibWeb/Page/ScreenWakeLockHandle.h>
 #include <LibWeb/Painting/ChromeMetrics.h>
 #include <LibWebCommon/Bindings/Navigation.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
@@ -75,6 +73,7 @@
 #include <LibWebCommon/Fullscreen/FullscreenRequestType.h>
 #include <LibWebCommon/Gamepad/GamepadSnapshot.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
+#include <LibWebCommon/HTML/AutoplayPolicy.h>
 #include <LibWebCommon/HTML/ColorPickerUpdateState.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
 #include <LibWebCommon/HTML/FaviconChangeCause.h>
@@ -82,6 +81,7 @@
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/HistoryHandlingBehavior.h>
 #include <LibWebCommon/HTML/HistoryOperation.h>
+#include <LibWebCommon/HTML/InputMode.h>
 #include <LibWebCommon/HTML/POSTResource.h>
 #include <LibWebCommon/HTML/PostedMessageDescriptor.h>
 #include <LibWebCommon/HTML/ReplicatedNavigableState.h>
@@ -89,11 +89,11 @@
 #include <LibWebCommon/HTML/Scripting/EnvironmentId.h>
 #include <LibWebCommon/HTML/SelectItem.h>
 #include <LibWebCommon/HTML/UserActivationConsumption.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/VisibilityState.h>
 #include <LibWebCommon/HTML/WebViewHints.h>
 #include <LibWebCommon/HTML/WindowType.h>
 #include <LibWebCommon/HTML/WorkerAgentForward.h>
-#include <LibWebCommon/IndexedDB/TransactionChanges.h>
 #include <LibWebCommon/Page/CompositorContextId.h>
 #include <LibWebCommon/Page/ContextMenuForInputEventsTarget.h>
 #include <LibWebCommon/Page/EventResult.h>
@@ -104,6 +104,7 @@
 #include <LibWebCommon/Page/PendingDialog.h>
 #include <LibWebCommon/Page/PointerLockResponse.h>
 #include <LibWebCommon/Page/QueuedInputEvent.h>
+#include <LibWebCommon/Page/ScreenWakeLockState.h>
 #include <LibWebCommon/Page/SpellingError.h>
 #include <LibWebCommon/Page/TextEditingCommand.h>
 #include <LibWebCommon/Page/TextReplacement.h>
@@ -118,7 +119,9 @@
 #include <LibWebCommon/UIEvents/KeyCode.h>
 #include <LibWebCommon/WebAuthentication/AuthenticatorMessages.h>
 #include <LibWebCommon/WebExtensions/ExtensionViewType.h>
+#include <LibWebCommon/WebView/AccessibilityNodeData.h>
 #include <LibWebCommon/WebView/DictionaryLookup.h>
+#include <LibWebCommon/WebView/Mutation.h>
 #include <LibWebCommon/WebView/StorageSetResult.h>
 
 class ServiceWorkerFetchClientEndpoint;
@@ -143,7 +146,6 @@ enum class ScreenshotResult : u8;
 
 namespace MediaSession {
 
-class ActiveMediaSessionTracker;
 struct MediaSessionState;
 
 }
@@ -158,6 +160,18 @@ enum class HubWillReply : u8 {
     Yes,
 };
 
+// What the input method of the platform needs to know of the page.
+struct InputMethodState {
+    Optional<DevicePixelRect> caret_rect {};
+    bool is_enabled { false };
+    bool is_sensitive { false };
+    HTML::InputMode input_mode { HTML::InputMode::Text };
+    i32 cursor { 0 };
+    i32 anchor { 0 };
+    Utf16String text_before_cursor {};
+    Utf16String text_after_cursor {};
+};
+
 class WEB_API Page final : public GC::Cell {
     GC_CELL(Page, GC::Cell);
     GC_DECLARE_ALLOCATOR(Page);
@@ -169,8 +183,8 @@ public:
 
     PageClient& client() { return m_client; }
     PageClient const& client() const { return m_client; }
-    void acquire_screen_wake_lock();
-    void release_screen_wake_lock();
+    // Counts one more or one fewer screen wake lock that the elements of the page hold.
+    void hold_screen_wake_lock(bool holds);
     bool is_screen_wake_lock_active() const { return m_active_screen_wake_lock_count > 0; }
     bool has_compositor_host() const;
     void ensure_compositor_host();
@@ -222,12 +236,22 @@ public:
 
     HTML::HistoryExecutor& history_executor();
 
-    PictureInPicture::PictureInPictureController& picture_in_picture_controller() const { return *m_picture_in_picture_controller; }
+    void set_has_picture_in_picture_support(bool);
+    void did_open_picture_in_picture_window(Gfx::IntSize);
+    void picture_in_picture_window_did_resize(Gfx::IntSize);
+    void picture_in_picture_window_did_close(bool pause_video);
 
     GC::Ptr<HTML::Navigable> focused_navigable() const;
     GC::Ptr<HTML::LocalNavigable> hosted_focused_navigable() const;
     void set_focused_navigable(HTML::Navigable&);
     void system_focus_changed();
+    // The element that an assistive technology clicks as it presses the node of the accessibility tree.
+    GC::Ptr<DOM::Element> element_for_accessibility_press(UniqueNodeID);
+    // Returns whether the action went ahead.
+    bool perform_accessibility_action(UniqueNodeID, StringView action, WebView::AccessibilityActionValue const&);
+
+    // Brings the layout of the document with the focus up to date.
+    InputMethodState input_method_state();
     void focused_navigable_changed_in_another_page(HTML::CrossProcessId);
     void navigable_document_destroyed(Badge<DOM::Document>, HTML::LocalNavigable&);
 
@@ -399,16 +423,14 @@ public:
     CSSPixelRect request_select_dropdown(HTML::HTMLElement& target, Vector<HTML::SelectItem> items, u64 request_id);
 
     using SpellCheckRequest = GC::Ref<GC::Function<void(Vector<SpellingError>)>>;
-    bool spell_checking_available() const { return m_spell_checking_available; }
-    void set_spell_checking_available(bool available) { m_spell_checking_available = available; }
+    void set_spell_checking_available(bool available);
     // NB: The bindings translate the documents of the page, see Bindings/Rust/src/page/translation.rs.
     using TranslationCallback = GC::Ref<GC::Function<void(Optional<Vector<TranslationRun>>)>>;
     TranslationLanguageSample translation_language_sample();
     void start_translation(String const& source_language, String const& target_language);
     void stop_translation();
     using WritingSuggestionRequest = GC::Ref<GC::Function<void(Optional<WritingSuggestion>)>>;
-    bool writing_suggestions_available() const { return m_writing_suggestions_available; }
-    void set_writing_suggestions_available(bool available) { m_writing_suggestions_available = available; }
+    void set_writing_suggestions_available(bool available);
     using TextReplacementRequest = GC::Ref<GC::Function<void(Optional<TextReplacement>)>>;
     void receive_geolocation_position(u64 request_id, Geolocation::GeolocationPositionResult const&);
 
@@ -432,15 +454,8 @@ public:
     // NB: The top-level traversable's, which the UI process tells every page representing it.
     void set_emulated_position_data(Geolocation::GeolocationPositionResult const*);
 
-    void register_media_element(UniqueNodeID media_id);
-    void unregister_media_element(UniqueNodeID media_id);
-    void for_each_media_element(Function<void(HTML::HTMLMediaElement&)> const&);
-    MediaSession::ActiveMediaSessionTracker& active_media_session_tracker() { return *m_active_media_session_tracker; }
     void handle_media_session_action(Bindings::MediaSessionAction, Optional<double> seek_offset = {}, Optional<double> seek_time = {}, Optional<bool> fast_seek = {});
-    bool has_media_element_playing_audio(DOM::Document const&) const;
-    Vector<GC::Root<HTML::HTMLVideoElement>> video_elements_of(DOM::Document const&);
 
-    void sync_media_element_video_sink_ticking(ReadonlySpan<GC::Root<DOM::Document>> laid_out_documents);
     void restore_all_media_element_video_sinks();
     void detach_all_media_element_video_sinks_after_compositor_lost();
 
@@ -499,16 +514,11 @@ public:
     void copy_context_menu_image();
 
     using MediaContextMenu = Web::MediaContextMenu;
-    void did_request_media_context_menu(UniqueNodeID media_id, HTML::CrossProcessId local_root_id, HTML::CrossProcessId navigable_id, CSSPixelPoint, ByteString const& target, unsigned modifiers, MediaContextMenu const&, Optional<HTML::PreparedNavigationDescriptor>, HTML::ResourceRequestSettings const&, String extension_options);
-    void toggle_media_play_state();
-    void toggle_media_mute_state();
-    void toggle_media_loop_state();
-    void toggle_media_statistics_state();
-    void toggle_media_fullscreen_state();
-    void toggle_media_picture_in_picture_state();
-    void toggle_media_controls_state();
-    void set_media_playback_rate(double);
+    void run_media_context_menu_action(MediaContextMenuAction);
+    void set_media_context_menu_playback_rate(double);
     void set_picture_in_picture_window_controls_in_use(bool);
+
+    static void set_autoplay_settings(HTML::AutoplayPolicy, OrderedHashMap<String, HTML::AutoplayPolicy> const& site_policies);
 
     Optional<Utf16String> const& user_style() const { return m_user_style_sheet_source; }
     void set_user_style(Utf16String source);
@@ -556,9 +566,8 @@ public:
     FindInPageResult continue_find_in_page(FindInPageStep);
     FindInPageDim find_in_page_dim(DOM::Document const&) const;
     void stop_dimming_for_find_in_page();
-    // The find-in-page session, a cell of the Rust bindings, or null for a page that was never searched.
+
     GC::Ref<GC::ForeignCell> state() const { return m_state; }
-    GC::Ptr<GC::ForeignCell> find_in_page_session() const { return m_find_in_page_session; }
 
     bool listen_for_dom_mutations() const { return m_listen_for_dom_mutations; }
     void set_listen_for_dom_mutations(bool);
@@ -569,7 +578,7 @@ public:
     void set_accessibility_interested(bool);
 
     // Tells the page's documents whether something but their observers hears of their mutations, see
-    // DOM::Document::has_mutation_listener().
+    // DOCUMENT_HAS_MUTATION_LISTENER.
     void update_documents_with_mutation_listeners();
 
     void container_fullscreen_complete(HTML::CrossProcessId hosted_root_id);
@@ -579,13 +588,13 @@ public:
     void did_deny_fullscreen_window();
 
 private:
+    DOM::Node* node_for_accessibility(UniqueNodeID) const;
+
     explicit Page(GC::Ref<PageClient>);
     virtual void visit_edges(Visitor&) override;
     virtual void finalize() override;
 
     void update_focused_navigable(GC::Ptr<HTML::Navigable>);
-
-    GC::Ptr<HTML::HTMLMediaElement> media_context_menu_element();
 
     template<typename Callback>
     void for_each_canvas_element(Callback&& callback);
@@ -628,7 +637,6 @@ private:
     HTML::VisibilityState m_system_visibility_state { HTML::VisibilityState::Hidden };
 
     GC::Ref<HTML::HistoryExecutor> m_history_executor;
-    GC::Ref<PictureInPicture::PictureInPictureController> m_picture_in_picture_controller;
 
     struct PendingScreenshot {
         Function<void(Compositor::ScreenshotResult)> on_frame;
@@ -691,13 +699,8 @@ private:
     // back, so this page keeps them alive until they finish, if need be by timing out.
     HashTable<GC::Ref<HTML::CheckUnloadingCanceledState>> m_unloading_canceled_checks;
 
-    bool m_spell_checking_available { false };
-    bool m_writing_suggestions_available { false };
-    Vector<UniqueNodeID> m_media_elements;
-    NonnullOwnPtr<MediaSession::ActiveMediaSessionTracker> m_active_media_session_tracker;
     Vector<UniqueNodeID> m_canvas_elements;
     Vector<GC::Ref<HTML::OffscreenCanvas>> m_offscreen_canvases_pending_placeholder_commit;
-    Optional<UniqueNodeID> m_media_context_menu_element_id;
     Optional<UniqueNodeID> m_image_context_menu_element_id;
 
     Optional<ContextMenuRequest> m_context_menu_request;
@@ -715,8 +718,6 @@ private:
     // according to user preferences).
     // NOTE: This value also impacts the navigation processing model.
     bool m_pdf_viewer_supported { true };
-
-    GC::Ptr<GC::ForeignCell> m_find_in_page_session;
 
     bool m_listen_for_dom_mutations { false };
     bool m_accessibility_interested { false };
@@ -881,7 +882,7 @@ public:
     virtual void page_did_retain_blob_url_token([[maybe_unused]] HTML::CrossProcessId navigable_id, [[maybe_unused]] URL::BlobURLEntry::Token token) { }
     virtual Optional<FileAPI::SerializedBlobURLEntry> page_did_request_blob_url_entry([[maybe_unused]] Utf16String const& url, [[maybe_unused]] Optional<URL::BlobURLEntry::Token> token) { return {}; }
     virtual Optional<URL::Origin> page_did_request_blob_url_entry_origin([[maybe_unused]] Utf16String const& url) { return {}; }
-    virtual void page_did_update_indexed_database([[maybe_unused]] String const& url, [[maybe_unused]] IndexedDB::TransactionChanges const&) { }
+    virtual void page_did_update_indexed_database([[maybe_unused]] String const& update) { }
     struct NewWebViewResult {
         GC::Ptr<Page> page;
         String window_handle;
@@ -1074,7 +1075,7 @@ public:
     virtual RefPtr<HTML::DedicatedWorkerThreadLink> start_dedicated_worker([[maybe_unused]] HTML::WorkerAgentStartRequest&& request, [[maybe_unused]] Optional<CompositorContextId> display_tick_context_id) { return {}; }
     virtual void close_worker_agent([[maybe_unused]] HTML::WorkerAgentId agent_id, [[maybe_unused]] HTML::WorkerAgentOwnerToken owner_token) { }
 
-    virtual void page_did_mutate_dom([[maybe_unused]] Utf16FlyString const& type, [[maybe_unused]] DOM::Node const& target, [[maybe_unused]] DOM::NodeList& added_nodes, [[maybe_unused]] DOM::NodeList& removed_nodes, [[maybe_unused]] GC::Ptr<DOM::Node> previous_sibling, [[maybe_unused]] GC::Ptr<DOM::Node> next_sibling, [[maybe_unused]] Optional<Utf16FlyString> const& attribute_name) { }
+    virtual void page_did_mutate_dom([[maybe_unused]] DOM::Node const& target, [[maybe_unused]] WebView::Mutation::Type) { }
     virtual void flush_pending_dom_mutations() { }
     virtual void page_did_change_accessibility_tree() { }
 

@@ -9,7 +9,7 @@ use ak::Utf16String;
 #[cfg(feature = "jit")]
 use crate::bytecode::executable::StaticPropertyLookupCacheSite;
 #[cfg(feature = "jit")]
-use crate::bytecode::property_access::cached_property_slot;
+use crate::bytecode::property_access::cached_named_property_slot;
 use crate::gc::root::MarkedVec;
 use crate::interpreter::vm::Vm;
 use crate::layout::cell::Gc;
@@ -598,7 +598,7 @@ fn packed_primitive_count(target: &TypedArrayBase, source: Gc<Object>, source_le
     }
     // SAFETY: Nothing below runs code or allocates, so nothing writes the elements.
     unsafe {
-        array.with_indexed_packed_elements_from(0, |elements| {
+        array.with_dense_elements(|elements| {
             let elements = &elements[..source_length.min(elements.len())];
             elements
                 .iter()
@@ -624,7 +624,7 @@ fn set_typed_array_from_packed_primitives(
     let byte_offset = target.byte_offset() + target_offset * element_type.size();
     // SAFETY: Nothing below runs code or collects garbage (resolving a rope does not), so nothing writes the elements.
     unsafe {
-        source.with_indexed_packed_elements_from(0, |elements| {
+        source.with_dense_elements(|elements| {
             let numbers = elements[..count].iter().map(|element| {
                 // NB: ToNumber of these values throws nothing.
                 element.to_number(vm).map_or(f64::NAN, Value::as_f64)
@@ -794,7 +794,8 @@ fn typed_array_species_is_known_default(vm: &Vm, realm: Gc<Realm>, typed_array: 
     let constructor_cache =
         vm.static_property_lookup_cache(StaticPropertyLookupCacheSite::SpeciesConstructorConstructor);
     // NB: An accessor is no object.
-    let Some(constructor) = cached_property_slot(typed_array.upcast(), constructor_cache, 0) else {
+    let Some(constructor) = cached_named_property_slot(vm, typed_array.upcast(), &NAMES.constructor, constructor_cache)
+    else {
         return false;
     };
     if !constructor.is_object() {

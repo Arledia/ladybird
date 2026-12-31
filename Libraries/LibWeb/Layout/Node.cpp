@@ -18,7 +18,6 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/Painting/BoxViews.h>
-#include <LibWeb/Painting/PaintFacts.h>
 #include <LibWeb/Painting/ScrollSnap.h>
 
 #ifndef NDEBUG
@@ -28,28 +27,6 @@
 #endif
 
 namespace Web::Layout {
-
-u8 Node::dom_paint_facts_of(DOM::Node const* node)
-{
-    if (!node)
-        return 0;
-    u8 facts = 0;
-    if (node->is_inert())
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::Inert);
-    if (node->is_editable_or_editing_host())
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::EditableOrEditingHost);
-    if (node->inside_blocking_wheel_event_handler())
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::InsideBlockingWheelEventHandler);
-    if (auto const* navigable_container = as_if<HTML::NavigableContainer>(*node); navigable_container && HTML::content_navigable(*navigable_container))
-        facts |= static_cast<u8>(RustFFI::DomPaintFact::NestedNavigableContainer);
-    if (auto const* html_element = as_if<HTML::HTMLElement>(*node)) {
-        if (HTML::is_devolvable_widget(*html_element))
-            facts |= static_cast<u8>(RustFFI::DomPaintFact::DevolvableWidget);
-        if (html_element->associated_shadow_host_pseudo_element() == CSS::PseudoElement::Placeholder)
-            facts |= static_cast<u8>(RustFFI::DomPaintFact::Placeholder);
-    }
-    return facts;
-}
 
 // The build stamps a row out of its node's identity, binds it to the node, and makes the layout node for it here. A row
 // stamped for no node at all is an anonymous box.
@@ -149,24 +126,21 @@ bool style_record_installed_by_render_state(NodeWithStyle const& node, CSS::Styl
     return style_record_identity.value() != 0 && RustFFI::render_state_installed_style_record(node.document_host(), Node::slot_id(&node)) == style_record_identity.value();
 }
 
-// A box keeps the style it was built for when the new record's display asks for another kind of box: the layout tree
-// update that the display change marks builds that box from the element's record, and a layout that runs before the
-// build would otherwise lay out a box of one kind by the style of another. The element holds the new record from now
-// on, so the box pins the one it keeps until the build replaces it. A record the render side installed in the box
-// already passed its own check.
+// The element holds the new record from now on, so a box that can't show it pins the record that it keeps, until the
+// layout tree update that the display change marks replaces or removes the box. A record the render side installed in
+// the box already passed its own check.
 bool NodeWithStyle::keeps_style_until_rebuilt(CSS::InstalledStyle const& style)
 {
-    if (!m_style_record || m_has_layout_derived_style)
+    if (!m_style_record || !style)
         return false;
-    if (!style || RustFFI::layout_box_can_show_style(kind(), m_style_record, style.groups()))
+    auto const derived_style = !m_has_layout_derived_style ? RustFFI::DerivedBoxStyle::None
+        : is_generated_for_pseudo_element()                ? RustFFI::DerivedBoxStyle::OfPseudoElement
+        : is_replaced_element()                            ? RustFFI::DerivedBoxStyle::OfReplacedElement
+                                                           : RustFFI::DerivedBoxStyle::OfElement;
+    if (RustFFI::layout_box_can_show_style(kind(), derived_style, m_style_record, style.groups()))
         return false;
     pin_style_record_for_cxx_consumers();
     return true;
-}
-
-static Painting::StyleHoldsImageValues style_holds_image_values(CSS::InstalledStyle const& style)
-{
-    return has_flag(style.dependency_flags(), CSS::StyleRecordDependencyFlag::HoldsImageValues) ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No;
 }
 
 void NodeWithStyle::apply_style(CSS::InstalledStyle const& style)
@@ -221,9 +195,7 @@ void NodeWithStyle::apply_style(CSS::InstalledStyle style, StyleImages images)
     }
     // Viewport propagation and anonymous box inheritance can give the box a different record.
     if (images == StyleImages::Unchanged && !changes_published_record && !m_has_layout_derived_style && (!element || !element->is_viewport_propagation_source()))
-        Painting::push_paint_facts_after_style_attach(*this, dom_node);
-    else if (style.groups() == m_style_record)
-        attach_style_resources(m_style_record_identity, style_holds_image_values(style), dom_node);
+        RustFFI::painting_queue_paint_facts_of_node(document_host(), slot_id(this), kind(), dom_node);
     else
         attach_style_resources();
     // A pseudo layout node can outlive replacement of the DOM pseudo's record until the layout
@@ -235,28 +207,14 @@ void NodeWithStyle::apply_style(CSS::InstalledStyle style, StyleImages images)
 
 void NodeWithStyle::attach_style_resources()
 {
-    // A box can carry a style of its own. Without the record's image flag, ask the groups the box holds.
-    auto holds_image_values = CSS::StyleEngineFFI::style_engine_groups_hold_image_values(m_style_record) ? Painting::StyleHoldsImageValues::Yes : Painting::StyleHoldsImageValues::No;
-    attach_style_resources(m_style_record_identity, holds_image_values, dom_node());
+    auto* generator = is_generated_for_pseudo_element() ? pseudo_element_generator().ptr() : nullptr;
+    RustFFI::layout_attach_style_resources(document_host(), slot_id(this), kind(), m_style_record, dom_node(), generator);
 }
 
-void NodeWithStyle::attach_style_resources(CSS::StyleRecordID style_record, Painting::StyleHoldsImageValues holds_image_values, DOM::Node* dom_node)
-{
-    // What another record holds says nothing of this node's.
-    if (style_record != m_style_record_identity)
-        return attach_style_resources();
-    auto& document = this->document();
-    auto* background_image_element = as_if<DOM::Element>(dom_node);
-    if (!background_image_element && is_generated_for_pseudo_element())
-        background_image_element = pseudo_element_generator().ptr();
-    auto const* style = holds_image_values == Painting::StyleHoldsImageValues::Yes ? m_style_record : nullptr;
-    RustFFI::layout_attach_style_images(document_host(), slot_id(this), style, &document, &document.css_image_resources(), document.page().client().device_pixels_per_css_pixel_for_style(), background_image_element);
-    Painting::push_paint_facts_after_style_attach(*this, dom_node);
-}
-
-void NodeWithStyle::refresh_style_from_arena(CSS::StyleRecordID record, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources)
+void NodeWithStyle::refresh_style_from_arena(RustFFI::NodeKind kind, CSS::StyleRecordID record, CSS::ComputedValuesFFI::StyleRecordGroups const* payloads, bool derived, bool should_attach_resources)
 {
     release_pinned_style_record();
+    m_kind = kind;
     m_style_record_identity = record;
     m_style_record = payloads;
     m_has_layout_derived_style = derived;

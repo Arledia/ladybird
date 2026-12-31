@@ -27,12 +27,14 @@ extern "C" {
 // Called by Bindings/Rust/src/fetch/infrastructure/fetch_controller.rs.
 FetchController* web_fetch_controller_create();
 void web_fetch_controller_terminate(FetchController*);
+void web_fetch_controller_stop(void* controller);
 HTML::IPCSerializationRecord const* web_fetch_controller_serialized_abort_reason(FetchController*);
-void web_fetch_controller_set_state_to_aborted(FetchController*);
+bool web_fetch_controller_set_state_to_aborted(FetchController*);
 HTML::IPCSerializationRecord* web_fetch_controller_reset_serialized_abort_reason(FetchController*);
 void web_fetch_controller_stop_request(FetchController*);
 bool web_fetch_controller_has_report_timing_steps(FetchController*);
 void web_fetch_controller_set_stop_steps(FetchController*, GC::Cell*, void (*steps)(GC::Cell*));
+void web_fetch_controller_set_fetch_ended_steps(FetchController*, GC::Cell*, void (*steps)(GC::Cell*));
 void web_fetch_controller_report_timing(FetchController*, HTML::EnvironmentSettingsObject& global_settings_object);
 bool web_fetch_controller_response_arrived(FetchController const*);
 bool web_fetch_controller_did_read_body_to_end(FetchController*);
@@ -42,6 +44,12 @@ void web_fetch_controller_retarget_for_sync_xhr(FetchController*);
 
 // Defined in Bindings/Rust/src/fetch/infrastructure/fetch_controller.rs.
 void web_rust_fetch_controller_abort(FetchController&, HTML::EnvironmentSettingsObject&);
+
+// Defined in Bindings/Rust/src/fetch/fetching.rs.
+Streams::ReadableStream* web_fetch_create_body_stream(GC::Cell& realm);
+
+// Defined in Bindings/Rust/src/html/shared_responses.rs.
+void web_html_shared_response_did_stop_fetch(GC::Cell& entry);
 }
 
 GC_DEFINE_ALLOCATOR(FetchController);
@@ -68,8 +76,9 @@ void FetchController::visit_edges(GC::Cell::Visitor& visitor)
     visitor.visit(m_fetch_ended_steps);
     visitor.visit(m_algorithms);
     visitor.visit(m_task_destination);
-    visitor.visit(m_create_body_stream_steps);
+    visitor.visit(m_body_stream_realm);
     visitor.visit(m_stop_steps);
+    visitor.visit(m_shared_response);
     visitor.visit(m_handle_fetch_cancel_steps);
 }
 
@@ -122,8 +131,8 @@ GC::Ref<Page> FetchController::page() const
 
 GC::Ref<Streams::ReadableStream> FetchController::create_body_stream() const
 {
-    if (m_create_body_stream_steps)
-        return m_create_body_stream_steps->function()();
+    if (m_body_stream_realm)
+        return GC::Ref { *web_fetch_create_body_stream(*m_body_stream_realm) };
     return Streams::ReadableStream::create(settings_object());
 }
 
@@ -193,7 +202,7 @@ void FetchController::let_go_of_request()
 {
     VERIFY(has_nothing_to_stop());
     m_algorithms = FetchAlgorithms::create(FetchAlgorithms::Input { m_control_block->body_intent() });
-    m_create_body_stream_steps = nullptr;
+    m_body_stream_realm = nullptr;
 
     // NB: The body of a keepalive request, which is small, counts against the quota of its client until the request is
     //     done.
@@ -208,11 +217,16 @@ void FetchController::abort(HTML::EnvironmentSettingsObject& settings_object)
 }
 
 // https://fetch.spec.whatwg.org/#fetch-controller-abort
-void FetchController::set_state_to_aborted()
+bool FetchController::set_state_to_aborted()
 {
+    // NB: A stopped fetch has already discarded its response algorithms.
+    if (m_control_block->is_stopped())
+        return false;
+
     // 1. Set controller’s state to "aborted".
     m_control_block->set_state(State::Aborted);
     WebDriver::BiDi::network_fetch_stopped(*this, "Fetch was aborted"sv);
+    return true;
 }
 
 HTML::IPCSerializationRecord& FetchController::reset_serialized_abort_reason()
@@ -224,6 +238,10 @@ HTML::IPCSerializationRecord& FetchController::reset_serialized_abort_reason()
 // https://fetch.spec.whatwg.org/#fetch-controller-terminate
 void FetchController::terminate()
 {
+    // NB: A stopped fetch has given up the algorithms that the response of a terminated one is handed to.
+    if (m_control_block->is_stopped())
+        return;
+
     // To terminate a fetch controller controller, set controller’s state to "terminated".
     m_control_block->set_state(State::Terminated);
     WebDriver::BiDi::network_fetch_stopped(*this, "Fetch was terminated"sv);
@@ -307,6 +325,9 @@ void FetchController::stop_request()
     if (auto cancel_steps = exchange(m_handle_fetch_cancel_steps, nullptr))
         cancel_steps->function()(m_serialized_abort_reason);
 
+    if (auto shared_response = exchange(m_shared_response, nullptr))
+        web_html_shared_response_did_stop_fetch(*shared_response);
+
     if (!m_started_fetch.has_value())
         return;
     m_started_fetch->fetch_executor->post(stop_command(state(), m_started_fetch->fetch_id));
@@ -340,14 +361,26 @@ void web_fetch_controller_set_stop_steps(FetchController* controller, GC::Cell* 
     }));
 }
 
+void web_fetch_controller_set_fetch_ended_steps(FetchController* controller, GC::Cell* cell, void (*steps)(GC::Cell*))
+{
+    controller->set_fetch_ended_steps(GC::create_function(GC::Heap::the(), GC::captures(GC::Ref { *cell }, steps), [](auto& cell, auto& steps) {
+        steps(cell.ptr());
+    }));
+}
+
 void web_fetch_controller_terminate(FetchController* controller)
 {
     controller->terminate();
 }
 
-void web_fetch_controller_set_state_to_aborted(FetchController* controller)
+void web_fetch_controller_stop(void* controller)
 {
-    controller->set_state_to_aborted();
+    static_cast<FetchController*>(controller)->stop_fetch();
+}
+
+bool web_fetch_controller_set_state_to_aborted(FetchController* controller)
+{
+    return controller->set_state_to_aborted();
 }
 
 HTML::IPCSerializationRecord* web_fetch_controller_reset_serialized_abort_reason(FetchController* controller)

@@ -19,7 +19,6 @@
 #include <LibGfx/InterpolationColorSpace.h>
 #include <LibGfx/ScalingMode.h>
 #include <LibWeb/CSS/Display.h>
-#include <LibWeb/CSS/EasingFunction.h>
 #include <LibWeb/CSS/Enums.h>
 #include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/PropertyID.h>
@@ -28,10 +27,6 @@
 #include <LibWeb/CSS/StyleStructRef.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
-#include <LibWeb/CSS/TransformFunctions.h>
-#include <LibWeb/CSS/URL.h>
 #include <LibWeb/Export.h>
 #include <LibWeb/StyleEngineRustFFI.h>
 #include <LibWebCommon/CSS/PreferredColorScheme.h>
@@ -48,7 +43,6 @@ class AnimatedProperties;
 
 class ComputedStyleRecordView;
 class StyleComputer;
-class StyleScope;
 
 class InitialValues {
 public:
@@ -135,9 +129,8 @@ enum class StyleRecordDependencyFlag : u8 {
     DependsOnViewportMetrics = 1 << 0,
     FontMetricsDependOnViewportMetrics = 1 << 1,
     InDisplayNoneSubtree = 1 << 2,
-    // Bit 3 is the engine's publication-time inherited-group swap eligibility, never stored on a record.
-    // The record holds an <image> in a property whose images a layout node loads and observes.
-    HoldsImageValues = 1 << 4,
+    // Bit 3 is the engine's publication-time inherited-group swap eligibility, never stored on a record. Bit 4 is
+    // for the engine alone: the record holds an <image> whose images a layout node loads and observes.
     // A highlight pseudo-element whose color or background-color the author origin decided, on itself or up
     // its highlight chain.
     HighlightColorsAuthored = 1 << 5,
@@ -145,23 +138,6 @@ enum class StyleRecordDependencyFlag : u8 {
     HighlightColorIsCurrentColor = 1 << 6,
 };
 AK_ENUM_BITWISE_OPERATORS(StyleRecordDependencyFlag);
-
-inline Display display_from_ffi_display(ComputedValuesFFI::FfiDisplay const& display)
-{
-    switch (static_cast<Display::Type>(display.tag)) {
-    case Display::Type::OutsideAndInside:
-        return Display {
-            static_cast<DisplayOutside>(display.outside),
-            static_cast<DisplayInside>(display.inside),
-            display.list_item ? Display::ListItem::Yes : Display::ListItem::No,
-        };
-    case Display::Type::Internal:
-        return Display { static_cast<DisplayInternal>(display.internal) };
-    case Display::Type::Box:
-        return Display { static_cast<DisplayBox>(display.box_value) };
-    }
-    VERIFY_NOT_REACHED();
-}
 
 // The inherited longhands a style holds as bits beside its inherited groups, each read at its
 // field's shift and width.
@@ -264,7 +240,8 @@ public:
         Yes,
     };
 
-    RefPtr<StyleValue const> computed_style_value(PropertyID, WithAnimationsApplied = WithAnimationsApplied::Yes) const;
+    // A null handle if there is no value.
+    RustStyleValueHandle computed_style_value(PropertyID, WithAnimationsApplied = WithAnimationsApplied::Yes) const;
 
     // The style record this style is a view of, or is copied from, where it has one.
     StyleRecordRef const& record() const { return m_record; }
@@ -282,8 +259,6 @@ public:
 
     bool is_property_important(PropertyID) const;
 
-    bool depends_on_viewport_metrics() const { return m_depends_on_viewport_metrics; }
-    bool font_metrics_depend_on_viewport_metrics() const { return m_font_metrics_depend_on_viewport_metrics; }
     bool in_display_none_subtree() const { return m_in_display_none_subtree; }
 
     ~ComputedValues();
@@ -295,8 +270,7 @@ public:
 
     ContentVisibility content_visibility() const { return static_cast<ContentVisibility>(m_noninherited.misc_layout->content_visibility); }
     ReadonlySpan<ComputedValuesFFI::ComputedCursor> cursor() const { return m_inherited.ui->cursor_span(); }
-    Display display() const { return display_from_ffi_display(m_noninherited.box->display); }
-    Display display_before_box_type_transformation() const { return display_from_ffi_display(m_noninherited.box->display_before_box_type_transformation); }
+    Display display() const { return Display { m_noninherited.box->display }; }
     Positioning position() const { return position_from_reset_bits(m_noninherited.reset_bits); }
     Appearance appearance() const { return static_cast<Appearance>(m_noninherited.misc_layout->appearance); }
     bool native_appearance_disabled() const { return m_noninherited.misc_layout->native_appearance_disabled; }
@@ -307,20 +281,11 @@ public:
     double effective_zoom() const { return effective_zoom_of(m_inherited.values); }
     ComputedValuesFFI::InheritedSetValues const& inherited_set_values() const { return m_inherited.values; }
 
-    RefPtr<StyleValue const> anchor_inset(PropertyID property_id) const
-    {
-        auto const* handle = anchor_inset_handle(property_id);
-        if (!handle)
-            return {};
-        static_assert(sizeof(RustStyleValueHandle) == sizeof(*handle));
-        return style_value_from_handle(property_id, reinterpret_cast<RustStyleValueHandle const&>(*handle));
-    }
     ComputedValuesFFI::ComputedLengthBox const& scroll_margin() const { return m_noninherited.misc_interaction->scroll_margin; }
 
     ComputedValuesFFI::ResetBits reset_bits() const { return m_noninherited.reset_bits; }
 
     Color color() const { return m_inherited.text->color_value(); }
-    RefPtr<StyleValue const> background_color_style_value() const;
 
     void for_each_font(Function<void(ComputedValuesFFI::FfiFontOfStyle const&)> const& callback) const { m_inherited.font->for_each_font(callback); }
     CSSPixels font_size() const { return m_inherited.font->font_size; }
@@ -338,8 +303,6 @@ public:
 
 private:
     void borrow_style_record_groups(ComputedValuesFFI::StyleRecordGroups const* groups);
-
-    RefPtr<StyleValue const> style_value_from_handle(PropertyID, RustStyleValueHandle const&) const;
 
     ComputedValuesFFI::ComputedStyleValueHandle const* anchor_inset_handle(PropertyID property_id) const
     {
@@ -378,9 +341,7 @@ public:
         {
             if (!value.is_cursor_value)
                 return nullptr;
-            auto style_value = StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(
-                static_cast<StyleValueFFI::StyleValueData const*>(value.cursor.pointer)));
-            return style_value->as_cursor();
+            return adopt_ref(*new CursorStyleValue(RustStyleValueHandle::retained(static_cast<StyleValueFFI::StyleValueData const*>(value.cursor.pointer))));
         }
         PreferredColorScheme color_scheme_value() const { return static_cast<PreferredColorScheme>(color_scheme); }
         ReadonlySpan<Utf16FlyString> color_schemes_span() const
@@ -409,7 +370,6 @@ public:
         ComputedValuesFFI::FfiFontOfStyle first_available_font() const;
         // Leaves out the faces that wait on their loads.
         WEB_API void for_each_font(Function<void(ComputedValuesFFI::FfiFontOfStyle const&)> const&) const;
-        FontStyleKeyword font_style_keyword() const;
     };
 
 private:
@@ -498,8 +458,6 @@ public:
     struct MiscInteractionValues : ComputedValuesFFI::MiscInteractionValues {
         static constexpr size_t style_group_index = to_underlying(StyleGroupIndex::MiscInteractionValues);
 
-        Optional<Utf16FlyString> view_transition_name_value() const;
-        bool view_transition_name_is_match_element() const;
         ScrollSnapStrictness scroll_snap_strictness_value() const { return static_cast<ScrollSnapStrictness>(scroll_snap_strictness); }
     };
 
@@ -541,15 +499,12 @@ private:
     };
 
     NonInheritedValues m_noninherited;
-    mutable OwnPtr<HashMap<PropertyID, NonnullRefPtr<StyleValue const>>> m_style_value_cache;
     // The style record the values are a view of, or a copy of a view of, which they keep alive
     // and read their longhands from.
     StyleRecordRef m_record;
     RefPtr<ComputedValues const> m_base_values;
     ComputedValues const* m_borrowed_base_values { nullptr };
     RefPtr<AnimatedProperties const> m_animated_properties;
-    bool m_depends_on_viewport_metrics { false };
-    bool m_font_metrics_depend_on_viewport_metrics { false };
     bool m_in_display_none_subtree { false };
 };
 
@@ -591,44 +546,6 @@ inline ComputedValuesFFI::ResetBits style_record_reset_bits(ComputedValuesFFI::S
     constexpr auto root_count = to_underlying(StyleGroupIndex::Count) - ComputedValuesFFI::STYLE_GROUP_ROOT_START;
     return *reinterpret_cast<ComputedValuesFFI::ResetBits const*>(slots + root_count + 3);
 }
-
-// The groups of a style, laid out as a style record's are, over `payloads`, one per group in group
-// order, with `values` beside the inherited ones and `reset` after the set pointers, for a reader of
-// a style record's groups to read a style no record holds. It counts no reference, and `payloads`
-// must outlive it.
-struct StyleRecordGroupsOverPayloads {
-    AK_MAKE_NONCOPYABLE(StyleRecordGroupsOverPayloads);
-    AK_MAKE_NONMOVABLE(StyleRecordGroupsOverPayloads);
-
-public:
-    StyleRecordGroupsOverPayloads(Array<void const*, to_underlying(StyleGroupIndex::Count)> const& payloads, ComputedValuesFFI::InheritedSetValues values, ComputedValuesFFI::ResetBits reset)
-        : root { payloads[ComputedValuesFFI::STYLE_GROUP_ROOT_START], payloads[ComputedValuesFFI::STYLE_GROUP_ROOT_START + 1], payloads[ComputedValuesFFI::STYLE_GROUP_ROOT_START + 2] }
-        , inherited(inherited_set.groups)
-        , rare(payloads.data() + ComputedValuesFFI::STYLE_GROUP_RARE_SET_START)
-        , visual(payloads.data() + ComputedValuesFFI::STYLE_GROUP_VISUAL_SET_START)
-        , reset(reset)
-    {
-        static_assert(to_underlying(StyleGroupIndex::Count) - ComputedValuesFFI::STYLE_GROUP_ROOT_START == 3);
-        for (size_t index = 0; index < ComputedValuesFFI::STYLE_GROUP_RARE_SET_START; ++index)
-            inherited_set.groups[index] = payloads[index];
-        inherited_set.values = values;
-    }
-
-    void const* root[3];
-    void const* const* inherited;
-    void const* const* rare;
-    void const* const* visual;
-    ComputedValuesFFI::ResetBits reset;
-
-private:
-    // Laid out as a style's inherited set is: its groups, then what it holds beside them, with no
-    // custom properties.
-    struct {
-        void const* groups[ComputedValuesFFI::STYLE_GROUP_RARE_SET_START];
-        ComputedValuesFFI::InheritedSetValues values;
-        void const* custom_properties { nullptr };
-    } inherited_set;
-};
 
 template<typename StyleGroup>
 StyleGroup const& style_record_group(ComputedValuesFFI::StyleRecordGroups const* record)

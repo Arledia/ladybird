@@ -427,6 +427,7 @@ impl Op<'_> {
             Op::LoadDateValue => OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::DATES)),
             Op::CheckPropertyAbsenceCacheable => OpInfo::check(ExitKind::BadShape, I::TAGGED),
             Op::CheckNonNegativeInt32 => OpInfo::check(ExitKind::Overflow, I::INT32),
+            Op::CheckTypedArrayLength => OpInfo::check(ExitKind::SlowPath, I::INT32),
             Op::CheckUint32IsInt32 => OpInfo::check(ExitKind::NotInt32, I::INT32),
             Op::LoadTypedArrayLength | Op::LoadTypedArrayDataOffset => {
                 OpInfo::pure(I::POINTER).with_properties(P::reading(Locations::TYPED_ARRAY_STORAGE))
@@ -438,6 +439,7 @@ impl Op<'_> {
             Op::LoadTypedArrayKind => OpInfo::pure(I::POINTER),
             Op::TypedArrayDataAddress => OpInfo::pure(I::POINTER),
             Op::CheckTypedArrayStorage => OpInfo::check(ExitKind::OutOfBounds, I::POINTER),
+            Op::CheckLoopLimit => OpInfo::pure(I::INT32_2).exiting(ExitKind::Hoisted),
             Op::CheckBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_2),
             Op::CheckBothBounds => OpInfo::check(ExitKind::OutOfBounds, I::INT32_3),
             // NB: Typed array accesses take the address of the typed array last, which keeps it alive.
@@ -610,7 +612,7 @@ impl Op<'_> {
             Op::Jump { .. } | Op::Unreachable => OpInfo::control(I::NONE),
             Op::Branch { condition, .. } => OpInfo::control(I::Exactly(condition.input_reprs())),
             Op::BranchTruthy { .. } | Op::Return => OpInfo::control(I::TAGGED),
-            Op::BranchOnPc { .. } => OpInfo::control(I::INT32),
+            Op::BranchOnPc { .. } | Op::Int32Switch { .. } => OpInfo::control(I::INT32),
             Op::ShapeSwitch { .. } => OpInfo::control(I::OBJECT)
                 .with_properties(P::reading(Locations::SHAPES))
                 .exiting(ExitKind::BadShape),
@@ -882,6 +884,7 @@ impl BranchCondition {
             | BranchCondition::Object
             | BranchCondition::NonNegativeInt32
             | BranchCondition::Int32Value
+            | BranchCondition::Int32Payload
             | BranchCondition::Int32OrBoolean
             | BranchCondition::Double
             | BranchCondition::String
@@ -897,7 +900,7 @@ impl BranchCondition {
             | BranchCondition::OrdinaryIsExtensible
             | BranchCondition::HtmlDdaObject
             | BranchCondition::HoleFillableArray
-            | BranchCondition::ArrayIterator
+            | BranchCondition::ArrayIterator(_)
             | BranchCondition::ProxyObject
             | BranchCondition::DataView
             | BranchCondition::TypedArray

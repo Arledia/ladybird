@@ -13,8 +13,9 @@ use core::ptr::NonNull;
 
 use libjs_rust::api::{
     EmbedderCell, EmbedderClass, EmbedderValue, ErrorKind, ErrorType, ForeignCellMember, Gc, Member, Object,
-    PropertyKey, Realm, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, call, construct,
+    PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm, call, construct,
 };
+use libweb_rust::html::custom_element_registry;
 
 use crate::bindings::conversions::{ToJs, to_promise_in_realm};
 use crate::bindings::cpp_cell::{LentCppCell, cpp_class};
@@ -312,7 +313,7 @@ impl CallbackTypeData {
 
         verify_arguments_are_of_world_of_realm(vm, realm, this_argument, arguments);
 
-        let completion = run_in_realm_of_world(vm, realm, &relevant_settings, ScriptOrModule::Empty, || {
+        let completion = run_in_realm_of_world(vm, realm, &relevant_settings, || {
             // FIXME: 10. Let jsArgs be the result of converting args to a JavaScript arguments list.
             //            If this throws an exception, set completion to the completion value representing the thrown exception and jump to the step labeled return.
 
@@ -408,7 +409,7 @@ impl CallbackTypeData {
         let mut function = Value::from_object(object);
 
         // 10. If ! IsCallable(O) is false, then:
-        let completion = run_in_realm_of_world(vm, realm, &relevant_settings, ScriptOrModule::Empty, || 'completion: {
+        let completion = run_in_realm_of_world(vm, realm, &relevant_settings, || 'completion: {
             if !object.is_function() {
                 // 1. Let getResult be Get(O, opName).
                 // 2. If getResult is an abrupt completion, set completion to getResult and jump to the step labeled return.
@@ -501,6 +502,18 @@ impl CallbackFunction {
     pub(crate) unsafe fn from_raw(callback: *mut c_void) -> Self {
         // SAFETY: Guaranteed by the caller.
         Self(unsafe { CallbackType::from_raw(callback) })
+    }
+
+    /// The callback function value that libweb_rust holds.
+    pub(crate) fn of_handle(callback: custom_element_registry::CallbackType) -> Self {
+        // SAFETY: The handle is that of a live callback, which libweb_rust has from handle().
+        unsafe { Self::from_raw(callback.cell().as_ptr()) }
+    }
+
+    /// The callback function value, as libweb_rust holds it.
+    pub(crate) fn handle(&self) -> custom_element_registry::CallbackType {
+        // SAFETY: The callback is live.
+        unsafe { custom_element_registry::CallbackType::from_cell(self.0.0.as_non_null().cast()) }
     }
 
     /// The callback function value that a C++ caller lends, which can be a callback function value whose object is not
@@ -635,7 +648,7 @@ impl CallbackFunction {
         //     callable’s return type.
         //     If this throws an exception, set completion to the completion value representing the thrown exception.
         // FIXME: This does no conversion.
-        let completion = run_in_realm_of_world(vm, realm, &relevant_settings, ScriptOrModule::Empty, || {
+        let completion = run_in_realm_of_world(vm, realm, &relevant_settings, || {
             construct(vm, function_value.as_function(), arguments, None).map(Value::from_object)
         });
 

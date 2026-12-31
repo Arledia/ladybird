@@ -23,7 +23,6 @@
 #include <LibCore/Process.h>
 #include <LibCore/StatsLog.h>
 #include <LibCore/System.h>
-#include <LibDevTools/IndexedDBSerialization.h>
 #include <LibFetch/Loader/ContentBlocker.h>
 #include <LibFetch/Loader/LoaderConfig.h>
 #include <LibGC/Heap.h>
@@ -38,10 +37,9 @@
 #include <LibWeb/Bindings/MainThreadVM.h>
 #include <LibWeb/Bindings/WrapperWorld.h>
 #include <LibWeb/CSS/CustomPropertyData.h>
-#include <LibWeb/CSS/Parser/ErrorReporter.h>
+#include <LibWeb/CSS/ProcessStyleData.h>
+#include <LibWeb/CSS/SerializationMode.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorConnection.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/Compositor/RenderClock.h>
@@ -56,15 +54,12 @@
 #include <LibWeb/DOM/ShadowRoot.h>
 #include <LibWeb/DOMURL/DOMURL.h>
 #include <LibWeb/Dump.h>
-#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Fetching/Fetching.h>
 #include <LibWeb/FileAPI/BlobURLStore.h>
 #include <LibWeb/Gamepad/GamepadRegistry.h>
-#include <LibWeb/HTML/AutoplaySettings.h>
 #include <LibWeb/HTML/BroadcastChannel.h>
 #include <LibWeb/HTML/BrowsingContext.h>
 #include <LibWeb/HTML/EventLoop/EventLoop.h>
-#include <LibWeb/HTML/FormAssociatedTextControlElement.h>
 #include <LibWeb/HTML/HTMLIFrameElement.h>
 #include <LibWeb/HTML/HTMLInputElement.h>
 #include <LibWeb/HTML/HTMLOptionElement.h>
@@ -88,17 +83,15 @@
 #include <LibWeb/Page/RenderingStats.h>
 #include <LibWeb/Painting/BoxViews.h>
 #include <LibWeb/Painting/DocumentPaintState.h>
-#include <LibWeb/Painting/FlexboxInspectorOverlay.h>
 #include <LibWeb/Painting/PaintingRustBridge.h>
 #include <LibWeb/PermissionsAPI/PermissionStore.h>
-#include <LibWeb/PictureInPicture/PictureInPictureController.h>
 #include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/Platform/FontPlugin.h>
 #include <LibWeb/Platform/ImageDecoder.h>
 #include <LibWeb/PointerLock/PointerLock.h>
+#include <LibWeb/SVG/SVGDecodedImageData.h>
 #include <LibWeb/ServiceWorker/ServiceWorkerContainer.h>
 #include <LibWeb/UIEvents/EventNames.h>
-#include <LibWeb/UIEvents/InputTypes.h>
 #include <LibWeb/UIEvents/MouseEvent.h>
 #include <LibWeb/WebDriver/BiDi/Network.h>
 #include <LibWeb/WebExtensions/ContentScripts.h>
@@ -114,7 +107,6 @@
 #include <LibWebCommon/WebView/DictionaryLookup.h>
 #include <WebContent/ConnectionFromClient.h>
 #include <WebContent/DevToolsDebugger.h>
-#include <WebContent/DevToolsIndexedDB.h>
 #include <WebContent/PageClient.h>
 #include <WebContent/PageHost.h>
 #include <WebContent/TestConnection.h>
@@ -220,8 +212,8 @@ void ConnectionFromClient::release_memory()
         return;
     is_pending = true;
 
-    Web::CSS::StyleScope::release_kept_data();
-    Web::CSS::StyleScope::release_shaped_texts();
+    Web::CSS::release_kept_style_data();
+    Web::CSS::release_shaped_texts();
     // NB: The JIT hints are shared by every thread of the process, so they go here, once, with the HTTP memory caches.
     Web::Bindings::clear_javascript_jit_hints();
 
@@ -232,6 +224,25 @@ void ConnectionFromClient::release_memory()
         Web::HTML::main_thread_event_loop().release_rendering_of_hidden_documents();
         release_memory_of_this_thread();
     });
+}
+
+static void clear_caches(Function<void()> on_complete = {})
+{
+    Web::Fetch::Fetching::clear_http_memory_cache();
+    Web::Bindings::clear_javascript_jit_hints();
+    Web::CSS::release_kept_style_data();
+    WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_http_memory_cache, move(on_complete));
+}
+
+void ConnectionFromClient::clear_http_memory_cache(bool websites_only, IPC::Reply<> reply)
+{
+    auto on_complete = [reply = move(reply)] { reply(); };
+    if (websites_only) {
+        Web::Fetch::Fetching::clear_website_http_memory_cache_entries();
+        WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_website_http_memory_cache_entries, move(on_complete));
+        return;
+    }
+    clear_caches(move(on_complete));
 }
 
 void ConnectionFromClient::set_font_service(IPC::ChannelEnd<FontClientEndpoint> end, IPC::File catalog, u64 catalog_size, u64 generation)
@@ -679,6 +690,22 @@ void ConnectionFromClient::connect_to_request_server(IPC::ChannelEnd<RequestClie
 {
     if (on_request_server_connection)
         on_request_server_connection(end, client_id, top_level_site);
+}
+
+RefPtr<Requests::RequestClient> ConnectionFromClient::connect_for_host_permission(URL::URL const& url)
+{
+    auto response = send_sync_but_allow_failure<Messages::WebContentClient::DidRequestConnectionForHostPermission>(url);
+    if (!response)
+        return {};
+    auto end = response->take_end();
+    if (!end.has_value())
+        return {};
+    auto request_client = end->connect<Requests::RequestClient>(response->client_id());
+    if (request_client.is_error()) {
+        dbgln("Failed to connect to the RequestServer of {}: {}", url.serialized_host(), request_client.error());
+        return {};
+    }
+    return request_client.release_value();
 }
 
 TestConnection* ConnectionFromClient::test_connection()
@@ -1474,19 +1501,8 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     }
 
     if (request == "dump-style-sheets") {
-        if (auto doc = page->page().local_top_level_document()) {
-            dbgln("=== In document: ===");
-            doc->style_scope().for_each_css_style_sheet([&](auto& sheet) {
-                Web::dump_sheet(sheet);
-            });
-
-            doc->for_each_shadow_root([&](auto& shadow_root) {
-                dbgln("=== In shadow root {}: ===", host_of(shadow_root)->debug_description());
-                Web::CSS::StyleScope { shadow_root }.for_each_css_and_adopted_style_sheet([&](auto& sheet) {
-                    Web::dump_sheet(sheet);
-                });
-            });
-        }
+        if (auto doc = page->page().local_top_level_document())
+            Web::dump_style_sheets(*doc);
         return;
     }
 
@@ -1495,11 +1511,11 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
             dbgln("+ {}", title);
             for (size_t i = to_underlying(Web::CSS::first_longhand_property_id); i <= to_underlying(Web::CSS::last_longhand_property_id); ++i) {
                 auto property_id = static_cast<Web::CSS::PropertyID>(i);
-                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal));
+                dbgln("|  {} = {}", Web::CSS::string_from_property_id(property_id), style.computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal));
             }
             if (custom_property_data) {
                 custom_property_data->for_each_property([](Utf16FlyString const& name, Web::CSS::StyleProperty const& property) {
-                    dbgln("|  {} = {}", name, property.value->to_string(Web::CSS::SerializationMode::Normal));
+                    dbgln("|  {} = {}", name, property.value.to_utf16_string(Web::CSS::SerializationMode::Normal));
                 });
             }
             dbgln("---");
@@ -1531,7 +1547,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     }
 
     if (request == "dump-all-css-errors") {
-        Web::CSS::Parser::ErrorReporter::the().dump();
+        Web::dump_css_errors();
         return;
     }
 
@@ -1586,10 +1602,7 @@ void ConnectionFromClient::debug_request(Web::PageId page_id, ByteString request
     }
 
     if (request == "clear-cache") {
-        Web::Fetch::Fetching::clear_http_memory_cache();
-        WebWorker::post_to_worker_threads(Web::Fetch::Fetching::clear_http_memory_cache);
-        Web::Bindings::clear_javascript_jit_hints();
-        Web::CSS::StyleScope::release_kept_data();
+        clear_caches();
         return;
     }
 
@@ -1838,13 +1851,13 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
             auto value = computed_values->computed_style_value(property_id);
             serialized.set(
                 Web::CSS::string_from_property_id(property_id).to_utf16_string().to_utf8_but_should_be_ported_to_utf16(),
-                value->to_string(Web::CSS::SerializationMode::Normal));
+                value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
         }
 
         // FIXME: Custom properties are not included in ComputedValues, so add them manually.
         if (auto custom_property_data = element.custom_property_data(pseudo_element)) {
             custom_property_data->for_each_property([&](Utf16FlyString const& name, Web::CSS::StyleProperty const& value) {
-                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value->to_string(Web::CSS::SerializationMode::Normal));
+                serialized.set(name.to_utf16_string().to_utf8_but_should_be_ported_to_utf16(), value.value.to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8());
             });
         }
 
@@ -1879,7 +1892,7 @@ void ConnectionFromClient::inspect_dom_node(Web::PageId page_id, WebView::DOMNod
         serialized.set("border-left-width"sv, box_model.border.left.to_double());
 
         auto serialize_property = [&](Web::CSS::PropertyID property_id) {
-            return computed_values->computed_style_value(property_id)->to_string(Web::CSS::SerializationMode::Normal);
+            return computed_values->computed_style_value(property_id).to_utf16_string(Web::CSS::SerializationMode::Normal).to_utf8();
         };
         serialized.set("box-sizing"sv, serialize_property(Web::CSS::PropertyID::BoxSizing));
         serialized.set("display"sv, serialize_property(Web::CSS::PropertyID::Display));
@@ -2065,7 +2078,7 @@ void ConnectionFromClient::inspect_current_flexbox(Web::PageId page_id, Web::Uni
     reply({});
 }
 
-void ConnectionFromClient::inspect_indexed_database_storage(Web::PageId page_id, IPC::Reply<JsonValue> reply)
+void ConnectionFromClient::inspect_indexed_databases(Web::PageId page_id, Web::IndexedDB::InspectionRequest request, String host, JsonValue names, JsonValue options, IPC::Reply<JsonValue> reply)
 {
     auto page = this->page(page_id);
     if (!page.has_value())
@@ -2073,71 +2086,13 @@ void ConnectionFromClient::inspect_indexed_database_storage(Web::PageId page_id,
 
     auto document = page->page().local_top_level_document();
     if (!document) {
-        reply(JsonObject {});
+        if (request == Web::IndexedDB::InspectionRequest::InspectStorage || request == Web::IndexedDB::InspectionRequest::InspectObjects)
+            reply(JsonObject {});
         return;
     }
 
-    reply(DevToolsIndexedDB::serialize_storage(*document));
-}
-
-void ConnectionFromClient::inspect_indexed_database_objects(Web::PageId page_id, String host, JsonValue names, JsonValue options, IPC::Reply<JsonValue> reply)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_top_level_document();
-    if (!document) {
-        reply(JsonObject {});
-        return;
-    }
-
-    reply(DevToolsIndexedDB::serialize_objects(*document, host, names, options));
-}
-
-void ConnectionFromClient::delete_indexed_database(Web::PageId page_id, String host, String name, IPC::Reply<JsonValue> reply)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_top_level_document();
-    if (!document)
-        return;
-
-    auto result = DevToolsIndexedDB::delete_database(*document, host, name);
-    if (!result.is_error())
-        reply(result.release_value());
-}
-
-void ConnectionFromClient::clear_indexed_database_object_store(Web::PageId page_id, String host, String name, IPC::Reply<JsonValue> reply)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_top_level_document();
-    if (!document)
-        return;
-
-    auto result = DevToolsIndexedDB::clear_object_store(*document, host, name);
-    if (!result.is_error())
-        reply(result.release_value());
-}
-
-void ConnectionFromClient::delete_indexed_database_record(Web::PageId page_id, String host, String name, IPC::Reply<JsonValue> reply)
-{
-    auto page = this->page(page_id);
-    if (!page.has_value())
-        return;
-
-    auto document = page->page().local_top_level_document();
-    if (!document)
-        return;
-
-    auto result = DevToolsIndexedDB::delete_record(*document, host, name);
-    if (!result.is_error())
-        reply(result.release_value());
+    if (auto answer = Web::IndexedDB::answer_devtools(*document, request, host, names, options); answer.has_value())
+        reply(answer.release_value());
 }
 
 void ConnectionFromClient::clear_inspected_dom_node(Web::PageId page_id)
@@ -2161,7 +2116,7 @@ void ConnectionFromClient::highlight_dom_node(Web::PageId page_id, Web::UniqueNo
 
     for (auto& navigable : Web::HTML::all_local_navigables()) {
         if (navigable.active_document() != nullptr) {
-            navigable.active_document()->set_highlighted_node(nullptr, {});
+            navigable.active_document()->remove_inspector_overlays(Web::DOM::RustFFI::InspectorOverlayKind::Highlight);
         }
     }
 
@@ -2179,45 +2134,28 @@ void ConnectionFromClient::highlight_dom_node(Web::PageId page_id, Web::UniqueNo
     if (!node->layout_node(read))
         return;
 
-    document.set_highlighted_node(node, pseudo_element);
+    Web::DOM::Document::highlight_node(*node, pseudo_element);
 }
 
-static Web::Painting::FlexboxInspectorOverlayOptions flexbox_inspector_overlay_options_from_json(JsonValue const& options)
+static Gfx::Color inspector_overlay_color(JsonObject const& options, Gfx::Color fallback)
 {
-    Web::Painting::FlexboxInspectorOverlayOptions result;
-
-    if (options.is_object()) {
-        auto const& object = options.as_object();
-        if (auto color = object.get_string("color"sv); color.has_value()) {
-            if (auto parsed_color = Gfx::Color::from_string(*color); parsed_color.has_value())
-                result.color = *parsed_color;
-        }
-    }
-
-    return result;
+    if (auto color = options.get_string("color"sv); color.has_value())
+        return Gfx::Color::from_string(*color).value_or(fallback);
+    return fallback;
 }
 
-static Web::Painting::GridInspectorOverlayOptions grid_inspector_overlay_options_from_json(JsonValue const& options)
+static Web::DOM::RustFFI::GridOverlayOptions grid_overlay_options_from_json(JsonObject const& options)
 {
-    Web::Painting::GridInspectorOverlayOptions result;
-
-    if (options.is_object()) {
-        auto const& object = options.as_object();
-        if (auto color = object.get_string("color"sv); color.has_value()) {
-            if (auto parsed_color = Gfx::Color::from_string(*color); parsed_color.has_value())
-                result.color = *parsed_color;
-        }
-
-        result.show_area_names = object.get_bool("showGridAreasOverlay"sv).value_or(result.show_area_names);
-        result.show_line_numbers = object.get_bool("showGridLineNumbers"sv).value_or(result.show_line_numbers);
-        result.show_infinite_lines = object.get_bool("showInfiniteLines"sv).value_or(result.show_infinite_lines);
-        result.show_track_sizes = object.get_bool("showGridTrackSizes"sv)
-                                      .value_or(object.get_bool("showGridTrackSizeLabels"sv)
-                                              .value_or(object.get_bool("showTrackSizes"sv)
-                                                      .value_or(result.show_track_sizes)));
-    }
-
-    return result;
+    return {
+        .color = inspector_overlay_color(options, { 76, 179, 212 }),
+        .show_area_names = options.get_bool("showGridAreasOverlay"sv).value_or(true),
+        .show_line_numbers = options.get_bool("showGridLineNumbers"sv).value_or(true),
+        .show_track_sizes = options.get_bool("showGridTrackSizes"sv)
+            .value_or(options.get_bool("showGridTrackSizeLabels"sv)
+                    .value_or(options.get_bool("showTrackSizes"sv)
+                            .value_or(false))),
+        .show_infinite_lines = options.get_bool("showInfiniteLines"sv).value_or(false),
+    };
 }
 
 void ConnectionFromClient::highlight_flexbox(Web::PageId page_id, Web::UniqueNodeID node_id, JsonValue options)
@@ -2236,7 +2174,7 @@ void ConnectionFromClient::highlight_flexbox(Web::PageId page_id, Web::UniqueNod
     if (!node->layout_node(read))
         return;
 
-    document.set_flexbox_highlighted_node(node, flexbox_inspector_overlay_options_from_json(options));
+    Web::DOM::Document::put_flexbox_overlay(*node, inspector_overlay_color(options.is_object() ? options.as_object() : JsonObject {}, { 148, 0, 255 }));
 }
 
 void ConnectionFromClient::clear_flexbox_highlight(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -2245,16 +2183,9 @@ void ConnectionFromClient::clear_flexbox_highlight(Web::PageId page_id, Web::Uni
     if (!page.has_value())
         return;
 
-    if (node_id != 0) {
-        auto* node = Web::DOM::Node::from_unique_id(node_id);
-        if (node)
-            node->document().clear_flexbox_highlighted_node(node);
-        return;
-    }
-
     for (auto& navigable : Web::HTML::all_local_navigables()) {
         if (navigable.active_document())
-            navigable.active_document()->clear_flexbox_highlighted_node(nullptr);
+            navigable.active_document()->remove_inspector_overlays(Web::DOM::RustFFI::InspectorOverlayKind::Flexbox, node_id);
     }
 }
 
@@ -2274,7 +2205,7 @@ void ConnectionFromClient::highlight_grid(Web::PageId page_id, Web::UniqueNodeID
     if (!node->layout_node(read))
         return;
 
-    document.set_grid_highlighted_node(node, grid_inspector_overlay_options_from_json(options));
+    Web::DOM::Document::put_grid_overlay(*node, grid_overlay_options_from_json(options.is_object() ? options.as_object() : JsonObject {}));
 }
 
 void ConnectionFromClient::clear_grid_highlight(Web::PageId page_id, Web::UniqueNodeID node_id)
@@ -2283,16 +2214,9 @@ void ConnectionFromClient::clear_grid_highlight(Web::PageId page_id, Web::Unique
     if (!page.has_value())
         return;
 
-    if (node_id != 0) {
-        auto* node = Web::DOM::Node::from_unique_id(node_id);
-        if (node)
-            node->document().clear_grid_highlighted_node(node);
-        return;
-    }
-
     for (auto& navigable : Web::HTML::all_local_navigables()) {
         if (navigable.active_document())
-            navigable.active_document()->clear_grid_highlighted_node(nullptr);
+            navigable.active_document()->remove_inspector_overlays(Web::DOM::RustFFI::InspectorOverlayKind::Grid, node_id);
     }
 }
 
@@ -2307,9 +2231,9 @@ void ConnectionFromClient::inspect_accessibility_tree(Web::PageId page_id, IPC::
 void ConnectionFromClient::request_accessibility_tree(Web::PageId page_id)
 {
     // Only an assistive technology asks for the tree (the UIs ask on its behalf once one uses the platform
-    // accessibility API), so from here on, focus changes and DOM changes reach it as well: see Document::
-    // set_active_element() and the mutation_side_effects hook of LibWeb/DOM/Node.cpp. Users without an assistive
-    // technology never reach this path, so they pay for neither.
+    // accessibility API), so from here on, focus changes and DOM changes reach it as well: see
+    // report_accessibility_focus() in Rust and the mutation_side_effects hook of LibWeb/DOM/Node.cpp. Users without an
+    // assistive technology never reach this path, so they pay for neither.
     if (auto page = this->page(page_id); page.has_value()) {
         page->page().set_accessibility_interested(true);
         page->publish_accessibility_tree(true);
@@ -2322,125 +2246,24 @@ void ConnectionFromClient::perform_accessibility_press(Web::PageId page_id, Web:
     if (!page.has_value())
         return;
 
-    auto* node = Web::DOM::Node::from_unique_id(node_id);
-    if (!node)
-        return;
-    auto* element = as_if<Web::DOM::Element>(node);
-    if (!element)
-        element = node->parent_element().ptr();
+    auto element = page->page().element_for_accessibility_press(node_id);
     if (!element)
         return;
 
     auto& document = element->document();
-    if (&document.page() != &page->page() || !document.is_fully_active() || !element->is_connected())
-        return;
-    if (!document.accessibility_tree_includes_element(*element))
-        return;
-    if (element->is_inert() || element->is_actually_disabled())
-        return;
-
     Web::HTML::Window::run_activation_notification_steps(document, Web::HTML::Window::NotifyPageClient::No);
     reply(document.id());
-    Web::UIEvents::fire_a_synthetic_pointer_event(*element, Web::UIEvents::EventNames::click, false);
+    Web::UIEvents::fire_a_click_event(*element);
     page->schedule_accessibility_tree_update(PageClient::AccessibilityUpdateDelay::Minimum);
 }
 
 void ConnectionFromClient::perform_accessibility_action(Web::PageId page_id, i64 node_id, String action, WebView::AccessibilityActionValue value)
 {
-    if (auto page = this->page(page_id); page.has_value()) {
-        auto* node = Web::DOM::Node::from_unique_id(Web::UniqueNodeID(node_id));
-        if (!node)
-            return;
-
-        // We need an (ancestor) element — not a text node or any other kind of non-element node.
-        bool walked_up_from_text = false;
-        if (!node->is_element()) {
-            node = node->parent_element().ptr();
-            if (!node)
-                return;
-            walked_up_from_text = true;
-        }
-
-        auto& element = static_cast<Web::DOM::Element&>(*node);
-
-        // Browse-mode navigation shows a focus ring on an element without moving DOM focus. Scroll it into view, and
-        // mark it as the page's AT focus target — which is painted as a browser overlay (see outline_data_for_paint).
-        // Keyboard activation and form state stay wherever the user last explicitly focused.
-        auto show_accessibility_focus_ring = [&element]() {
-            Web::DOM::scroll_element_into_view(element, Web::Bindings::ScrollBehavior::Auto, Web::Bindings::ScrollLogicalPosition::Nearest, Web::Bindings::ScrollLogicalPosition::Nearest);
-            element.document().set_accessibility_focus_target(&element);
-        };
-
-        if (action == "set_value"sv) {
-            auto* input = as_if<Web::HTML::HTMLInputElement>(element);
-            auto* number = value.get_pointer<double>();
-            if (!input || walked_up_from_text || !number || &input->document().page() != &page->page() || !input->document().is_fully_active())
-                return;
-            Web::HTML::input_set_slider_value_from_user(*input, *number);
-        } else if (action == "set_text_selection"sv || action == "set_text"sv || action == "replace_selected_text"sv) {
-            auto* control = as_if<Web::HTML::FormAssociatedTextControlElement>(element);
-            if (walked_up_from_text || !control)
-                return;
-            auto* range = value.get_pointer<WebView::AccessibilityTextRange>();
-            auto* text = value.get_pointer<Utf16String>();
-            if (action == "set_text_selection"sv ? !range : !text)
-                return;
-
-            auto can_perform_action = [&] {
-                return range ? Web::HTML::can_select_accessible_text(*control, page->page()) : Web::HTML::can_edit_accessible_text(*control, page->page());
-            };
-            if (!can_perform_action())
-                return;
-
-            element.document().set_accessibility_focus_target(nullptr);
-            element.document().run_focusing_steps(element, Web::HTML::FocusTrigger::Key);
-            if (!element.is_focused() || !can_perform_action())
-                return;
-
-            if (range) {
-                if (range->start > range->end || range->end > Web::HTML::text_control_relevant_value(*control).length_in_code_units())
-                    return;
-                Web::HTML::text_control_set_the_selection_range(*control, range->start, range->end, Web::HTML::SelectionDirection::None, Web::DOM::RustFFI::SelectionSource::Ui);
-            } else if (auto* navigable = as_if<Web::HTML::LocalNavigable>(element.document().navigable().ptr())) {
-                if (action == "set_text"sv) {
-                    auto original_selection = Web::HTML::text_control_selection(*control);
-                    auto original_value = Web::HTML::text_control_relevant_value(*control);
-                    auto length = static_cast<Web::WebIDL::UnsignedLong>(original_value.length_in_code_units());
-                    Web::HTML::text_control_set_the_selection_range(*control, 0, length);
-                    (void)navigable->event_handler().insert_replacement_text(*text);
-                    if (Web::HTML::text_control_relevant_value(*control) == original_value
-                        && Web::HTML::text_control_selection(*control) == Web::HTML::TextControlSelection { 0, length })
-                        Web::HTML::text_control_set_the_selection_range(*control, original_selection.start, original_selection.end, original_selection.direction);
-                } else {
-                    (void)navigable->event_handler().insert_replacement_text(*text);
-                }
-            }
-            update_input_method_state(page_id);
-        } else if (action == "focus"sv) {
-            // This early return on walked_up_from_text prevents VoiceOver from incorrectly identifying elements with
-            // focused text nodes as "selectable groups", and then unexpectedly interrupting its reading to announce
-            // them as such, and then stopping while it waits for user action.
-            if (walked_up_from_text)
-                return;
-            if (element.is_focusable()) {
-                // A focusable element takes real DOM focus (FocusTrigger::Key so :focus-visible matches and the ring
-                // is drawn, same as tabbing). Drop any browse-mode accessibility focus ring so it does not linger.
-                element.document().set_accessibility_focus_target(nullptr);
-                element.document().run_focusing_steps(element, Web::HTML::FocusTrigger::Key);
-            } else {
-                // A non-focusable element (heading, paragraph, etc.) cannot take DOM focus. Show the accessibility
-                // focus ring instead of forcing focusability by writing a tabindex attribute, which was a permanent,
-                // web-observable mutation of the page.
-                show_accessibility_focus_ring();
-            }
-        } else if (action == "scroll_into_view"sv) {
-            show_accessibility_focus_ring();
-        }
-
-        // Push a fresh tree after the action — what it moved (the focus, a scroll position) isn't a DOM mutation, so no
-        // other path would push it.
+    auto page = this->page(page_id);
+    // Push a fresh tree after the action — what it moved (the focus, a scroll position) isn't a DOM mutation, so no
+    // other path would push it.
+    if (page.has_value() && page->page().perform_accessibility_action(node_id, action, value))
         page->schedule_accessibility_tree_update(PageClient::AccessibilityUpdateDelay::Minimum);
-    }
 }
 
 void ConnectionFromClient::get_node_id_at_position(Web::PageId page_id, Web::DevicePixelPoint position, IPC::Reply<Web::UniqueNodeID> reply)
@@ -2819,7 +2642,12 @@ void ConnectionFromClient::set_dom_node_tag(Web::PageId, Web::UniqueNodeID node_
         MUST(new_element->append_child(*child_node));
     }
 
-    element.parent()->replace_child(*new_element, element).release_value_but_fixme_should_propagate_errors();
+    {
+        // NB: Without an execution context around it, the removal of a document element that is in a view transition would
+        //     perform a microtask checkpoint while it is under way.
+        Web::HTML::TemporaryExecutionContext context { element.document().relevant_settings_object() };
+        element.parent()->replace_child(*new_element, element).release_value_but_fixme_should_propagate_errors();
+    }
     reply(new_element->unique_id());
 }
 
@@ -2939,10 +2767,16 @@ void ConnectionFromClient::remove_dom_node(Web::PageId page_id, Web::UniqueNodeI
     auto* previous_dom_node = dom_node->previous_sibling();
     if (!previous_dom_node)
         previous_dom_node = dom_node->parent();
+    auto previous_dom_node_id = previous_dom_node->unique_id();
 
-    dom_node->remove();
+    {
+        // NB: Without an execution context around it, the removal of a document element that is in a view transition would
+        //     perform a microtask checkpoint while it is under way.
+        Web::HTML::TemporaryExecutionContext context { dom_node->document().relevant_settings_object() };
+        dom_node->remove();
+    }
 
-    reply(previous_dom_node->unique_id());
+    reply(previous_dom_node_id);
 }
 
 void ConnectionFromClient::take_document_screenshot(Web::PageId page_id, Compositing::ScreenshotRequestId request_id, bool from_the_viewport)
@@ -3460,53 +3294,6 @@ void ConnectionFromClient::unmark_text_from_input_method(Web::PageId page_id)
     update_input_method_state(page_id);
 }
 
-// https://html.spec.whatwg.org/multipage/interaction.html#input-modalities:-the-inputmode-attribute
-static Web::HTML::InputMode input_mode_of(Web::DOM::Node const& node)
-{
-    auto const* element = as_if<Web::HTML::HTMLElement>(node);
-    if (!element)
-        return Web::HTML::InputMode::Text;
-
-    if (auto input_mode = element->get_attribute(Web::HTML::AttributeNames::inputmode); input_mode.has_value()) {
-        if (input_mode->equals_ignoring_ascii_case("none"sv))
-            return Web::HTML::InputMode::None;
-        if (input_mode->equals_ignoring_ascii_case("text"sv))
-            return Web::HTML::InputMode::Text;
-        if (input_mode->equals_ignoring_ascii_case("tel"sv))
-            return Web::HTML::InputMode::Telephone;
-        if (input_mode->equals_ignoring_ascii_case("url"sv))
-            return Web::HTML::InputMode::URL;
-        if (input_mode->equals_ignoring_ascii_case("email"sv))
-            return Web::HTML::InputMode::Email;
-        if (input_mode->equals_ignoring_ascii_case("numeric"sv))
-            return Web::HTML::InputMode::Numeric;
-        if (input_mode->equals_ignoring_ascii_case("decimal"sv))
-            return Web::HTML::InputMode::Decimal;
-        if (input_mode->equals_ignoring_ascii_case("search"sv))
-            return Web::HTML::InputMode::Search;
-    }
-
-    // NB: An element without a valid inputmode gets the virtual keyboard its type suggests.
-    if (auto const* input_element = as_if<Web::HTML::HTMLInputElement>(*element)) {
-        using enum Web::HTML::InputTypeState;
-        switch (Web::HTML::input_type_state(*input_element)) {
-        case Telephone:
-            return Web::HTML::InputMode::Telephone;
-        case URL:
-            return Web::HTML::InputMode::URL;
-        case Email:
-            return Web::HTML::InputMode::Email;
-        case Number:
-            return Web::HTML::InputMode::Decimal;
-        case Search:
-            return Web::HTML::InputMode::Search;
-        default:
-            break;
-        }
-    }
-    return Web::HTML::InputMode::Text;
-}
-
 void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
 {
     auto page = this->page(page_id);
@@ -3516,45 +3303,8 @@ void ConnectionFromClient::update_input_method_state(Web::PageId page_id)
     // Push the updated input state to the UI, so platform input methods can place their overlays. We deliberately
     // push this asynchronously instead of answering a synchronous request from inside a UI-side text-input callback.
     // Blocking there re-enters the run loop and can deadlock input-method server <-> UI <-> WebContent message flow.
-    Optional<Web::DevicePixelRect> caret_rect;
-    bool is_enabled = false;
-    bool is_sensitive = false;
-    auto input_mode = Web::HTML::InputMode::Text;
-    Web::Editing::InputMethodSurroundingText surrounding;
-
-    auto navigable = page->page().hosted_focused_navigable();
-    if (auto document = navigable ? navigable->active_document() : nullptr) {
-        if (auto rect = document->current_caret_rect(); rect.has_value())
-            caret_rect = page->page().enclosing_device_rect(*rect);
-
-        if (auto const* text_control = as_if<Web::HTML::FormAssociatedTextControlElement>(document->focused_area().ptr())) {
-            auto const& html_element = *text_control;
-            auto const* input_element = as_if<Web::HTML::HTMLInputElement>(html_element);
-            // NB: Of the input elements, only those that hold text to edit take text input. That includes the email
-            //     and number fields, which have no selection API: They take text input with no surrounding text.
-            is_enabled = Web::HTML::is_mutable(*text_control);
-            if (input_element && !Web::HTML::input_has_type_fact(*input_element, Web::DOM::RustFFI::INPUT_FACT_HAS_SELECTABLE_TEXT))
-                is_enabled = false;
-            input_mode = input_mode_of(html_element);
-
-            if (input_element && Web::HTML::input_type_state(*input_element) == Web::HTML::InputTypeState::Password) {
-                // NB: Password fields report no surrounding text and are marked as sensitive. Composition still
-                //     works without surrounding text.
-                is_sensitive = true;
-            } else if (Web::HTML::text_control_selection_applies(*text_control)) {
-                surrounding = Web::Editing::input_method_surrounding_text(*document);
-            }
-        } else if (auto focused_area = document->focused_area(); focused_area && focused_area->is_editable_or_editing_host()) {
-            // The focused area is contenteditable, or a document with designMode enabled. Qt answers Qt::ImEnabled from
-            // this. While it's false, no composition begins: A dead key would be dropped before the engine ever saw it.
-            is_enabled = true;
-            input_mode = input_mode_of(*focused_area);
-
-            surrounding = Web::Editing::input_method_surrounding_text(*document);
-        }
-    }
-
-    async_did_update_input_method_state(page_id, caret_rect, is_enabled, is_sensitive, surrounding.cursor, surrounding.anchor, move(surrounding.before), move(surrounding.after), input_mode);
+    auto state = page->page().input_method_state();
+    async_did_update_input_method_state(page_id, state.caret_rect, state.is_enabled, state.is_sensitive, state.cursor, state.anchor, move(state.text_before_cursor), move(state.text_after_cursor), state.input_mode);
 }
 
 void ConnectionFromClient::set_content_blocking_policy(Web::PageId page_id, bool enabled, Vector<String> disabled_sites)
@@ -3631,7 +3381,26 @@ void ConnectionFromClient::set_force_dark_for_local_roots(Web::PageId page_id, b
 
 void ConnectionFromClient::set_autoplay_settings(Web::PageId, Web::HTML::AutoplayPolicy policy, OrderedHashMap<String, Web::HTML::AutoplayPolicy> site_policies)
 {
-    Web::HTML::AutoplaySettings::the().set_policy(policy, site_policies);
+    Web::Page::set_autoplay_settings(policy, site_policies);
+}
+
+void ConnectionFromClient::render_svg_icon(Web::PageId page_id, Core::AnonymousBuffer data, Gfx::IntSize size, Web::CSS::PreferredColorScheme color_scheme, IPC::Reply<Optional<Gfx::ShareableBitmap>> reply)
+{
+    auto page = this->page(page_id);
+    if (!page.has_value() || !data.is_valid()) {
+        reply({});
+        return;
+    }
+    m_page_host->ensure_compositor_host();
+    page->set_preferred_color_scheme(color_scheme);
+    Web::SVG::render_svg_icon(page->page(), data.bytes(), size, color_scheme)
+        ->when_resolved([reply = move(reply)](RefPtr<Gfx::Bitmap const> const& bitmap) {
+            auto result = bitmap ? bitmap->to_shareable_bitmap() : Gfx::ShareableBitmap {};
+            if (result.is_valid())
+                reply(result);
+            else
+                reply({});
+        });
 }
 
 void ConnectionFromClient::set_preferred_color_scheme(Web::PageId page_id, Web::CSS::PreferredColorScheme color_scheme)
@@ -3991,52 +3760,16 @@ void ConnectionFromClient::copy_context_menu_image(Web::PageId page_id)
         page->page().copy_context_menu_image();
 }
 
-void ConnectionFromClient::toggle_media_play_state(Web::PageId page_id)
+void ConnectionFromClient::run_media_context_menu_action(Web::PageId page_id, Web::MediaContextMenuAction action)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_play_state();
+        page->page().run_media_context_menu_action(action);
 }
 
-void ConnectionFromClient::toggle_media_mute_state(Web::PageId page_id)
+void ConnectionFromClient::set_media_context_menu_playback_rate(Web::PageId page_id, double playback_rate)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_mute_state();
-}
-
-void ConnectionFromClient::toggle_media_loop_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_loop_state();
-}
-
-void ConnectionFromClient::toggle_media_statistics_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_statistics_state();
-}
-
-void ConnectionFromClient::set_media_playback_rate(Web::PageId page_id, double playback_rate)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().set_media_playback_rate(playback_rate);
-}
-
-void ConnectionFromClient::toggle_media_fullscreen_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_fullscreen_state();
-}
-
-void ConnectionFromClient::toggle_media_picture_in_picture_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_picture_in_picture_state();
-}
-
-void ConnectionFromClient::toggle_media_controls_state(Web::PageId page_id)
-{
-    if (auto page = this->page(page_id); page.has_value())
-        page->page().toggle_media_controls_state();
+        page->page().set_media_context_menu_playback_rate(playback_rate);
 }
 
 void ConnectionFromClient::set_system_time_zone(Utf16String time_zone)
@@ -4266,7 +3999,7 @@ void ConnectionFromClient::exit_fullscreen(Web::PageId page_id)
 void ConnectionFromClient::set_has_picture_in_picture_support(Web::PageId page_id, bool has_support)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().picture_in_picture_controller().set_has_picture_in_picture_support(has_support);
+        page->page().set_has_picture_in_picture_support(has_support);
 }
 
 void ConnectionFromClient::set_offers_to_trust_certificates(Web::PageId page_id, bool self_signed, bool invalid)
@@ -4280,19 +4013,19 @@ void ConnectionFromClient::set_offers_to_trust_certificates(Web::PageId page_id,
 void ConnectionFromClient::did_open_picture_in_picture_window(Web::PageId page_id, Gfx::IntSize window_size)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().picture_in_picture_controller().did_open_window(window_size);
+        page->page().did_open_picture_in_picture_window(window_size);
 }
 
 void ConnectionFromClient::picture_in_picture_window_did_resize(Web::PageId page_id, Gfx::IntSize window_size)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().picture_in_picture_controller().window_did_resize(window_size);
+        page->page().picture_in_picture_window_did_resize(window_size);
 }
 
 void ConnectionFromClient::picture_in_picture_window_did_close(Web::PageId page_id, bool pause_video)
 {
     if (auto page = this->page(page_id); page.has_value())
-        page->page().picture_in_picture_controller().window_did_close(pause_video);
+        page->page().picture_in_picture_window_did_close(pause_video);
 }
 
 void ConnectionFromClient::set_picture_in_picture_window_controls_in_use(Web::PageId page_id, bool in_use)

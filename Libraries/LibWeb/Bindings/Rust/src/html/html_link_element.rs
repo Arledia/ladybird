@@ -22,9 +22,11 @@ use libhttp_rust::header::get_decode_and_split_link_header_value;
 use libhttp_rust::header_list::HeaderListView;
 use libhttp_rust::link_header::{Link, parse_link_field_value};
 use libjs_rust::api::{Trace, Vm};
+use liburl_rust::origin::Origin;
 use liburl_rust::url::ExcludeFragment;
 use liburl_rust::{RustUrl, Url};
 use libweb_rust::dom::bindings::TokenListAttribute;
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::domurl;
 use libweb_rust::html::image::referrer_policy_attribute_state;
 use libweb_rust::html::link::{
@@ -62,6 +64,7 @@ use crate::fetch::response::is_ok_status;
 use crate::html::cors_setting_attribute::{
     CORSSettingAttribute, cors_setting_attribute_from_keyword, cors_settings_attribute_credentials_mode,
 };
+use crate::html::favicon::process_the_linked_icon_resource;
 use crate::html::fetch_client::FetchClient;
 use crate::html::fetching::{
     OnFetchScriptComplete, create_a_potential_cors_request, fetch_a_modulepreload_module_script_graph,
@@ -144,10 +147,7 @@ fn device_pixel_ratio(environment: &CppEnvironmentSettingsObject) -> f64 {
 }
 
 fn fire_an_event(element: &CppElement, name: &str) {
-    // SAFETY: The element is live, and is an EventTarget whose cell starts where the element's does, as EventTarget is
-    //         its primary base class.
-    let event_target = unsafe { CppEventTarget::from_raw(element.as_ptr()) };
-    event_target.dispatch_event(Event::create(name, false, false, false));
+    CppEventTarget::of_node(element.cell()).dispatch_event(Event::create(name, false, false, false));
 }
 
 fn fetch_generation_of(el: &CppElement) -> u64 {
@@ -352,14 +352,11 @@ struct DefaultFetch {
     request_url: Url,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_rust_html_link_element_run_linked_resource_steps(
-    el: &LentCppCell<cpp_class::Element>,
-    steps: &LinkedResourceSteps,
-) {
-    let vm = el.vm();
-    let el = &CppElement::from_lent(el);
-    match *steps {
+pub(crate) fn run_linked_resource_steps(link: &NodeCell, steps: LinkedResourceSteps) {
+    let vm = Vm::of_this_thread();
+    // SAFETY: The link element is live.
+    let el = &unsafe { CppElement::from_raw(core::ptr::from_ref(link).cast_mut().cast()) };
+    match steps {
         LinkedResourceSteps::Default => default_fetch_and_process_the_linked_resource(vm, el),
         LinkedResourceSteps::DnsPrefetch => fetch_and_process_the_linked_dns_prefetch_resource(el),
         LinkedResourceSteps::Preconnect => fetch_and_process_the_linked_preconnect_resource(el),
@@ -411,9 +408,8 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
         &el.relevant_settings_object(),
         &materialize(&request),
         &FetchAlgorithms {
-            body_intent: BodyIntent::ConsumeForCallback,
-            process_response: None,
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+            ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
         },
         UseParallelQueue::No,
     );
@@ -431,7 +427,7 @@ fn default_fetch_and_process_the_linked_resource(vm: &Vm, el: &CppElement) {
 
 impl ProcessResponseConsumeBody for DefaultFetch {
     /// Step 6 of https://html.spec.whatwg.org/multipage/semantics.html#default-fetch-and-process-the-linked-resource
-    fn process_response(&self, _vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
+    fn process_response(&self, vm: &Vm, response: &CppResponseView, body_bytes: BodyBytes<'_>) {
         // "if, since the resource in question was fetched, it has become appropriate to fetch it again"
         if self.fetch_generation != fetch_generation_of(&self.element) {
             return;
@@ -467,9 +463,13 @@ impl ProcessResponseConsumeBody for DefaultFetch {
             is_same_origin_with_document: described
                 .url()
                 .is_some_and(|url| self.element.document().origin().is_same_origin(&url.origin())),
-            referrer_policy: response.parse_referrer_policy() as u8,
+            referrer_policy: response.parse_referrer_policy().to_record(),
         };
-        link::process_the_linked_resource(self.element.on_main_thread(), self.element.cell(), resource);
+        if link_types_of(self.element.on_main_thread(), self.element.cell()) & LINK_TYPE_ICON != 0 {
+            process_the_linked_icon_resource(vm, &self.element, self.fetch_generation, &resource);
+        } else {
+            link::process_the_linked_resource(self.element.on_main_thread(), self.element.cell(), resource);
+        }
     }
 }
 
@@ -672,9 +672,8 @@ fn fetch_and_process_the_linked_prefetch_resource(vm: &Vm, el: &CppElement) {
         &el.relevant_settings_object(),
         &materialize(&request),
         &FetchAlgorithms {
-            body_intent: BodyIntent::ConsumeForCallback,
-            process_response: None,
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, process_prefetch_response)),
+            ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
         },
         UseParallelQueue::No,
     );
@@ -701,6 +700,14 @@ impl ProcessResponseConsumeBody for PrefetchFetch {
     }
 }
 
+/// Steps 6 and 7 of https://html.spec.whatwg.org/multipage/links.html#preconnect
+pub(crate) fn preconnect_uses_credentials(crossorigin: CORSSettingAttribute, origin: &Origin, url: &Url) -> bool {
+    // 6. Let useCredentials be true.
+    // 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's origin, then
+    //    set useCredentials to false.
+    !matches!(crossorigin, CORSSettingAttribute::Anonymous) || origin.is_same_origin(&url.origin())
+}
+
 /// https://html.spec.whatwg.org/multipage/links.html#preconnect
 fn preconnect(options: &LinkProcessingOptions) {
     // 1. If options's href is an empty string, return.
@@ -724,9 +731,11 @@ fn preconnect(options: &LinkProcessingOptions) {
     }
 
     // FIXME: 5. Let partitionKey be the result of determining the network partition key given options's environment.
-    // FIXME: 6. Let useCredentials be true.
-    // FIXME: 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's
-    //           origin, then set useCredentials to false.
+
+    // 6. Let useCredentials be true.
+    // 7. If options's crossorigin is Anonymous and options's origin does not have the same origin as url's origin, then
+    //    set useCredentials to false.
+    let use_credentials = preconnect_uses_credentials(options.crossorigin, &options.environment.origin(), &url);
 
     // 8. The user agent should obtain a connection given partitionKey, url, and useCredentials.
     // FIXME: This should go through Fetch: https://fetch.spec.whatwg.org/#concept-connection-obtain
@@ -739,7 +748,7 @@ fn preconnect(options: &LinkProcessingOptions) {
         Some(document) => document.fallback_base_url(),
         None => options.environment.api_base_url(),
     };
-    resource_loader::preconnect(options.document.as_ref(), &url, &source_url);
+    resource_loader::preconnect(options.document.as_ref(), &url, &source_url, use_credentials);
 }
 
 #[derive(Trace)]
@@ -825,9 +834,8 @@ fn preload(vm: &Vm, options: &mut LinkProcessingOptions, process_response: Optio
         &options.environment,
         &materialize(&request),
         &FetchAlgorithms {
-            body_intent: BodyIntent::ConsumeForCallback,
-            process_response: None,
             process_response_consume_body: Some(ProcessResponseConsumeBodySteps::new(vm, steps)),
+            ..FetchAlgorithms::new(BodyIntent::ConsumeForCallback)
         },
         UseParallelQueue::No,
     );

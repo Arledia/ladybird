@@ -26,12 +26,13 @@ use libjs_rust::api::{
     EmbedderValue, ErrorKind, ErrorType, ExternalMemorySize, FunctionObject, Gc, HostObject,
     JS_HOST_OBJECT_HOST_DATA_OFFSET, JS_HOST_OBJECT_WRAPPABLE_OFFSET, JSHostClass, JSHostObjectHooks,
     NativeAccessorFunctions, Object, PrimitiveString, PropertyAttributes, PropertyKey, RawNativeFunction,
-    RawNativeFunctionPointer, Realm, RecordedCell, ScriptOrModule, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
+    RawNativeFunctionPointer, Realm, RecordedCell, ThrowCompletionOr, Trace, Value, Vm, WrapperOffsets,
     get_function_realm, host_class_of, host_data_of, is_host_instance_of,
 };
 use libweb_rust::dom::bindings::InterfaceObjectRef;
 
 use libweb_rust::dom::direct_getters::{self, Field, node_class_id_range};
+use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::node_class::NodeClassId;
 
 use crate::bindings::CallContext;
@@ -55,7 +56,7 @@ use crate::bindings::wrapper::wrap_wrappable_in_realm;
 use crate::bindings::wrapper_world::WrapperWorld;
 use crate::html::environments::{
     clean_up_after_running_a_callback, clean_up_after_running_script, prepare_to_run_a_callback, prepare_to_run_script,
-    run_in_realm_of_world,
+    realm_execution_context_of_raw_settings_object, run_in_realm_of_world,
 };
 use crate::html::{cross_origin, exception_reporting};
 
@@ -945,26 +946,24 @@ pub(crate) fn with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Re
     run_with_temporary_execution_context(realm, false, steps)
 }
 
-/// The relevant realm of the node document of `node`, a live node.
-pub(crate) fn realm_of_node_document(node: *mut c_void) -> Gc<Realm> {
+/// The relevant settings object of the node document of `node`.
+pub(crate) fn settings_object_of_node_document(node: &NodeCell) -> CppEnvironmentSettingsObject {
+    let node = core::ptr::from_ref(node).cast_mut().cast();
     // SAFETY: The node is live, and so is the relevant settings object of its document.
     unsafe { CppEnvironmentSettingsObject::from_raw(web_bindings_relevant_settings_object_of_node_document(node)) }
-        .realm()
 }
 
-/// Runs `run` with `context` with a temporary execution context of the relevant realm of the node document of `node`.
-///
-/// # Safety
-///
-/// The node must be live, `run` must be callable with `context`, and the call must be made on the main thread.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_bindings_with_temporary_execution_context_of_node_document(
-    node: NonNull<c_void>,
-    run: unsafe extern "C" fn(*mut c_void),
-    context: *mut c_void,
-) {
-    // SAFETY: Guaranteed by the caller.
-    with_temporary_execution_context(realm_of_node_document(node.as_ptr()), || unsafe { run(context) });
+/// The relevant realm of the node document of `node`.
+#[inline]
+pub(crate) fn realm_of_node_document(node: &NodeCell) -> Gc<Realm> {
+    let node = core::ptr::from_ref(node).cast_mut().cast();
+    // SAFETY: The node is live, and so is the relevant settings object of its document.
+    unsafe {
+        let settings_object = web_bindings_relevant_settings_object_of_node_document(node);
+        realm_execution_context_of_raw_settings_object(settings_object).as_ref()
+    }
+    .realm()
+    .expect("a settings object has a realm")
 }
 
 /// Runs the steps as with_temporary_execution_context() does, with the realm prepared to run callbacks as well, as an
@@ -980,7 +979,7 @@ fn run_with_temporary_execution_context<F: FnOnce() -> R, R>(realm: Gc<Realm>, c
     if callbacks_enabled {
         prepare_to_run_a_callback(vm, &settings_object);
     }
-    let result = run_in_realm_of_world(vm, realm, &settings_object, ScriptOrModule::Empty, steps);
+    let result = run_in_realm_of_world(vm, realm, &settings_object, steps);
     // NB: In the reverse order of the preparation, so that the callback cleanup finds the topmost script-having
     //     execution context that its preparation found.
     if callbacks_enabled {

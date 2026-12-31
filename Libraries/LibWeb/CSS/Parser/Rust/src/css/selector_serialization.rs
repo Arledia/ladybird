@@ -177,6 +177,9 @@ fn serialize_simple_selector(sink: &mut TextSink, selector: &SimpleSelector, con
                 | PseudoClassParameterType::SelectorList => {
                     serialize_selector_list(sink, pseudo_class.argument_selector_list, context);
                 }
+                PseudoClassParameterType::String => {
+                    serialize_a_string(sink, &StringUnits::Utf16(pseudo_class.identifier.unwrap()));
+                }
                 PseudoClassParameterType::Ident => {
                     serialize_identifier(sink, pseudo_class.identifier.unwrap());
                 }
@@ -192,6 +195,11 @@ fn serialize_simple_selector(sink: &mut TextSink, selector: &SimpleSelector, con
                 PseudoClassParameterType::LevelList => {
                     sink.push_separated(pseudo_class.levels.iter(), ", ", |sink, level| {
                         sink.push_ascii(&level.to_string());
+                    });
+                }
+                PseudoClassParameterType::ViewTransitionTypeList => {
+                    sink.push_separated(pseudo_class.view_transition_types.iter(), ", ", |sink, name| {
+                        serialize_identifier(sink, name);
                     });
                 }
             }

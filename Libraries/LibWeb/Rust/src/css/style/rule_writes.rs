@@ -11,13 +11,13 @@
 //! engine anything.
 
 use super::StyleEngine;
-use super::bridge::{
-    BoundScopeChain, FfiCascadeOrigin, intern_native_text, publish_style_rule, publish_style_rule_selectors,
-};
+use super::bridge::{BoundScopeChain, intern_native_text, publish_style_rule, publish_style_rule_selectors};
 use super::pipeline::rule_store::{CascadeLayerID, RuleDeclarations, RuleID, RuleKind, SheetID};
 use super::tree::TreeScopeID;
+use crate::css::cascaded_properties::CascadeOrigin;
 use crate::css::container_conditions::ContainerConditionsData;
 use crate::css::declaration_block::SharedDeclarationBlock;
+use crate::css::selector::SelectorListRef;
 use crate::css::selector_parser::RustParsedSelectorList;
 use crate::css::style_sheet::NativeStyleSheet;
 use crate::fast_hash::FastMap;
@@ -207,8 +207,10 @@ impl CompiledRule {
 
 /// A write to a document's style sheets, which the engine applies in the order the host made it.
 pub(crate) enum RuleWrite {
+    /// Replaces all text selectors, dropping the cached answers even when the sheet keeps some of its rules.
+    TextSelectors(Vec<SelectorListRef>),
     /// The engine adds the sheet the host numbered `sheet`, which cascades in `origin`.
-    AddSheet { sheet: u32, origin: FfiCascadeOrigin },
+    AddSheet { sheet: u32, origin: CascadeOrigin },
     /// The engine adds the sheet the host numbered `sheet`, which stands for the user agent sheet the process published
     /// from the native sheet `source_identity`.
     AddUserAgentSheet { sheet: u32, source_identity: u64 },
@@ -253,7 +255,8 @@ impl RuleWrite {
             Self::ReplaceSelectors { selectors, .. } => asks_more(selectors),
             // NB: The selectors of a user agent sheet are summed up where the process published it.
             Self::AddUserAgentSheet { .. } => true,
-            Self::AddSheet { .. }
+            Self::TextSelectors(_)
+            | Self::AddSheet { .. }
             | Self::BeginSheetRulesReplacement(_)
             | Self::RemoveRules(_)
             | Self::RuleDeclarations { .. }
@@ -264,8 +267,12 @@ impl RuleWrite {
 
     pub(crate) fn apply(self, engine: &mut StyleEngine) {
         match self {
+            Self::TextSelectors(lists) => {
+                engine.retained.projection.texts = super::text_selectors::TextSelectors::new(lists);
+                engine.host.element_inputs.restyle_everything();
+            }
             Self::AddSheet { sheet, origin } => {
-                let added = engine.add_sheet(origin.decode());
+                let added = engine.add_sheet(origin);
                 assert_eq!(added.0 + 1, sheet, "the engine numbers a sheet as its host did");
             }
             Self::AddUserAgentSheet { sheet, source_identity } => {
@@ -345,7 +352,7 @@ pub(crate) fn publish_native_rule_declarations(
 }
 
 /// Adds a sheet to the document's style engine, which cascades in `origin`, and answers the number the host gave it.
-pub(crate) fn add_sheet(host: &crate::render_state::DocumentHost, origin: FfiCascadeOrigin) -> u32 {
+pub(crate) fn add_sheet(host: &crate::render_state::DocumentHost, origin: CascadeOrigin) -> u32 {
     let sheet = host.published_rules().mint_sheet();
     host.write_rules(RuleWrite::AddSheet { sheet, origin });
     sheet
@@ -379,12 +386,6 @@ pub(crate) fn add_user_agent_sheet(host: &crate::render_state::DocumentHost, sou
     let sheet = host.published_rules().mint_sheet();
     host.write_rules(RuleWrite::AddUserAgentSheet { sheet, source_identity });
     sheet
-}
-
-/// Has the render owner apply the rule writes the host queued now, beside the host's task rather than in its next job.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_stream_rule_writes(host: &crate::render_state::DocumentHost) {
-    host.stream_writes_now();
 }
 
 /// Begins to replace the rules of the sheet `sheet`, whose rules the host compiles again, or none.

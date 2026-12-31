@@ -16,6 +16,7 @@ use ak::{FastHasher, Utf16FlyString, Utf16String};
 use indexmap::IndexMap;
 use libcompositing_rust::css_pixels::FfiCssPixelRect;
 use libgc_api::ForeignCellRoot;
+use libgfx_rust::IntSize;
 use libjs_rust::api::{MarkedVec, Trace, Vm};
 use liburl_rust::origin::Origin;
 use liburl_rust::{FfiOrigin, RustUrl, Url};
@@ -29,6 +30,7 @@ use libweb_rust::html::navigable::{
     SourceSnapshotParams, UserNavigationInvolvement, WindowType, allowed_by_sandboxing_to_navigate,
     urls_equal_excluding_fragments,
 };
+use libweb_rust::html::navigation_hooks::NavigationHooks;
 use libweb_rust::html::session_history_entry::SessionHistoryEntry;
 use libweb_rust::html::web_view_hints::WebViewHints;
 use libwebcommon_rust::html::cross_process_id::CrossProcessId;
@@ -47,8 +49,9 @@ use crate::bindings::global_object::CppWindow;
 use crate::bindings::interface::{cell_from_abi, with_temporary_execution_context};
 use crate::bindings::promise::{TaskSource, queue_a_global_task};
 use crate::bindings::world::{StoredValue, on_main_thread};
-use crate::dom::document::{CppDocument, document_from};
+use crate::dom::document::{CppDocument, document_from, document_of};
 use crate::fetch::infrastructure::http::requests::CppRequest;
+use crate::html::browsing_context::create_the_browsing_context_and_document_of_a_container;
 use crate::html::history::HistoryHandlingBehavior;
 use crate::html::history_step_application::{
     restore_the_history_object_state, update_document_for_history_step_application,
@@ -125,6 +128,11 @@ unsafe extern "C" {
     fn web_html_navigable_set_closing(navigable: *mut c_void, is_closing: bool);
     fn web_html_navigable_is_script_closable(navigable: *mut c_void) -> bool;
     fn web_html_navigable_definitely_close(navigable: *mut c_void);
+    fn web_html_navigable_close_without_prompt(navigable: *mut c_void);
+    fn web_html_local_navigable_open_picture_in_picture_window(
+        navigable: *mut c_void,
+        video_size: &IntSize,
+    ) -> *mut c_void;
     fn web_html_navigable_stop_loading(navigable: *mut c_void);
     fn web_html_navigable_report_opener_browsing_context(navigable: *mut c_void);
     fn web_html_navigable_viewport_rect(navigable: *mut c_void, viewport_rect: &mut FfiCssPixelRect);
@@ -207,6 +215,35 @@ pub(crate) fn marked_navigables<'vm>(vm: &'vm Vm, roots: &[ForeignCellRoot]) -> 
 pub(crate) unsafe extern "C" fn append_navigable(navigables: *mut c_void, navigable: *mut c_void) {
     // SAFETY: Guaranteed by the caller.
     unsafe { (*navigables.cast::<MarkedVec<'_, CppNavigable>>()).push(CppNavigable::from_raw(navigable)) };
+}
+
+/// What the bindings do for the navigables of libweb_rust.
+pub(crate) const HOOKS: NavigationHooks = NavigationHooks {
+    create_a_new_browsing_context_and_document: create_the_browsing_context_and_document_of_a_container,
+    inform_the_navigation_api_about_aborting_navigation: |navigable| {
+        CppNavigable::from(navigable).inform_the_navigation_api_about_aborting_navigation(Vm::of_this_thread());
+    },
+    perform_url_and_history_update_steps_of_creation: |document, url| {
+        let vm = Vm::of_this_thread();
+        perform_url_and_history_update_steps(
+            vm,
+            &document_of(vm, document),
+            url.clone(),
+            None,
+            HistoryHandlingBehavior::Replace,
+            SameDocumentNavigationKind::UrlAndHistoryUpdateOfCreation,
+        );
+    },
+    reload: |navigable| {
+        CppNavigable::from(navigable).reload(Vm::of_this_thread(), None, UserNavigationInvolvement::None, None);
+    },
+};
+
+impl From<LocalNavigableRef> for CppNavigable {
+    fn from(navigable: LocalNavigableRef) -> Self {
+        // SAFETY: The reference is to a live navigable.
+        unsafe { Self::from_raw(navigable.as_ptr()) }
+    }
 }
 
 impl CppNavigable {
@@ -346,6 +383,15 @@ impl CppNavigable {
         self.as_navigable_ref().active_document_origin()
     }
 
+    pub(crate) fn active_window_has_sticky_activation(&self) -> bool {
+        if !self.is_local() {
+            return self.as_navigable_ref().remote_active_window_has_sticky_activation();
+        }
+        self.active_document()
+            .and_then(|document| document.window())
+            .is_some_and(|window| window.has_sticky_activation())
+    }
+
     /// Whether the has cross-site ancestor of the relevant settings object of the active document is true.
     pub(crate) fn active_document_has_cross_site_ancestor(&self) -> bool {
         self.as_navigable_ref().active_document_has_cross_site_ancestor()
@@ -440,6 +486,24 @@ impl CppNavigable {
     pub(crate) fn definitely_close(&self) {
         // SAFETY: The navigable is live.
         unsafe { web_html_navigable_definitely_close(self.0.as_ptr()) };
+    }
+
+    /// Has the UI process open a Picture-in-Picture window for a video of the size in the active document. Answers the
+    /// traversable of the page that the window shows, if it opens one.
+    // NB: The navigable must be local.
+    pub(crate) fn open_picture_in_picture_window(&self, video_size: IntSize) -> Option<Self> {
+        // SAFETY: The navigable is live, and so is the traversable that this answers, if any.
+        unsafe {
+            let traversable = web_html_local_navigable_open_picture_in_picture_window(self.0.as_ptr(), &video_size);
+            (!traversable.is_null()).then(|| Self::from_raw(traversable))
+        }
+    }
+
+    /// Closes the traversable without asking the user whether to unload its documents.
+    // NB: The navigable must be a local top-level traversable.
+    pub(crate) fn close_without_prompt(&self) {
+        // SAFETY: The navigable is live.
+        unsafe { web_html_navigable_close_without_prompt(self.0.as_ptr()) };
     }
 
     /// https://html.spec.whatwg.org/multipage/document-lifecycle.html#nav-stop
@@ -1718,30 +1782,6 @@ pub(crate) fn perform_url_and_history_update_steps(
     );
 }
 
-/// For Rust/src/html/navigable_container.rs.
-#[unsafe(no_mangle)]
-extern "C" fn web_html_perform_url_and_history_update_steps_of_creation(
-    document: &LentCppCell<cpp_class::Document>,
-    url: &RustUrl,
-) {
-    // SAFETY: LibWeb lends a URL for the call.
-    let url = unsafe { url.to_url() };
-    perform_url_and_history_update_steps(
-        document.vm(),
-        &CppDocument::from_lent(document),
-        url,
-        None,
-        HistoryHandlingBehavior::Replace,
-        SameDocumentNavigationKind::UrlAndHistoryUpdateOfCreation,
-    );
-}
-
-/// For Rust/src/html/declarative_refresh.rs.
-#[unsafe(no_mangle)]
-extern "C" fn web_html_local_navigable_reload(navigable: &LentCppCell<cpp_class::LocalNavigable>) {
-    CppNavigable::from_lent(navigable).reload(navigable.vm(), None, UserNavigationInvolvement::None, None);
-}
-
 /// For LocalNavigable.cpp.
 ///
 /// # Safety
@@ -1783,7 +1823,7 @@ unsafe extern "C" fn web_html_local_navigable_navigate_to_a_fragment(
     );
 }
 
-/// For LocalNavigable.cpp and Rust/src/html/navigable.rs.
+/// For LocalNavigable.cpp.
 #[unsafe(no_mangle)]
 extern "C" fn web_html_inform_the_navigation_api_about_aborting_navigation(
     navigable: &LentCppCell<cpp_class::LocalNavigable>,

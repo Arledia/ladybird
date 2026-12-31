@@ -4,14 +4,9 @@
  * SPDX-License-Identifier: BSD-2-Clause
  */
 
-use crate::dom::node::NodeCell;
 use crate::layout::replaced_sizing::SizeWithAspectRatio;
-use crate::painting::host::{
-    FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNavigableContainerPaintFacts, FfiReplacedImagePaintFacts,
-    FfiVideoPaintFacts, FfiVideoRepresentation,
-};
+use crate::painting::host::{FfiCanvasPaintFacts, FfiFormControlPaintFacts, FfiNavigableContainerPaintFacts};
 use crate::painting::image_content::ImageContent;
-use crate::painting::paint_changes::poster_frame_paint_facts;
 use crate::painting::record::change_ticks::RowPaintChange;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -34,28 +29,6 @@ impl Default for VideoPaintFacts {
     }
 }
 
-impl VideoPaintFacts {
-    /// # Safety
-    ///
-    /// `facts.poster_video` must be null or point to a live video element, and the call must be made on the main thread.
-    pub(crate) unsafe fn from_ffi(facts: &FfiVideoPaintFacts) -> Self {
-        match facts.representation {
-            FfiVideoRepresentation::VideoFrame => Self::VideoFrame(facts.has_video_frame.then_some(VideoFrameFacts {
-                src_width: facts.video_src_width,
-                src_height: facts.video_src_height,
-                sink_handle: facts.video_sink_handle,
-            })),
-            FfiVideoRepresentation::PosterFrame => {
-                // SAFETY: Guaranteed by the caller.
-                let video = unsafe { facts.poster_video.cast::<NodeCell>().as_ref() };
-                // SAFETY: As above.
-                Self::PosterFrame(video.and_then(|video| unsafe { poster_frame_paint_facts(video) }))
-            }
-            FfiVideoRepresentation::TransparentBlack => Self::TransparentBlack,
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ImagePaintFacts {
     pub natural: SizeWithAspectRatio,
@@ -73,20 +46,6 @@ impl Default for ImagePaintFacts {
             content: ImageContent::default(),
             preserve_aspect_ratio_align: crate::layout::svg_formatting_context::PRESERVE_ASPECT_RATIO_X_MID_Y_MID,
             preserve_aspect_ratio_meet_or_slice: crate::layout::svg_formatting_context::MEET_OR_SLICE_MEET,
-        }
-    }
-}
-
-impl ImagePaintFacts {
-    /// # Safety
-    ///
-    /// `facts.frame` must be null or point to a live `Gfx::DecodedImageFrame`.
-    pub(crate) unsafe fn from_ffi(facts: &FfiReplacedImagePaintFacts) -> Self {
-        Self {
-            natural: SizeWithAspectRatio::from_ffi(&facts.natural),
-            content: unsafe { ImageContent::of_frame(facts.frame) },
-            preserve_aspect_ratio_align: facts.preserve_aspect_ratio_align,
-            preserve_aspect_ratio_meet_or_slice: facts.preserve_aspect_ratio_meet_or_slice,
         }
     }
 }

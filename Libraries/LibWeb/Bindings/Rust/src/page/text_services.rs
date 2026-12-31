@@ -9,7 +9,6 @@
 //! editing/document_editing.rs of libweb_rust.
 
 use core::cell::{Cell, RefCell};
-use core::ffi::c_void;
 use core::ptr::NonNull;
 use std::collections::HashSet;
 
@@ -18,7 +17,7 @@ use libjs_rust::api::{EmbedderCell, EmbedderClass, EmbedderValue, GcRefCell, Tra
 use libweb_rust::dom::bindings as dom_bindings;
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::editing::document_editing::{
-    self, EDITING_TASK_SPELL_EXEMPT_WORD_CHECK, EDITING_TASK_SPELL_TYPING_CHECK,
+    self, EDITING_SERVICE_TRANSIENT_ACTIVATION, EDITING_TASK_SPELL_EXEMPT_WORD_CHECK, EDITING_TASK_SPELL_TYPING_CHECK,
 };
 use libweb_rust::editing::spelling::{self, SpellingError};
 use libweb_rust::editing::text_replacement::{self, TypedWord};
@@ -32,11 +31,6 @@ use crate::bindings::promise::{OnceSteps, TaskSource, queue_an_element_task};
 use crate::bindings::world::on_main_thread;
 use crate::dom::document::{CppDocument, WeakCppDocument, document_of};
 use crate::internals::internals::PendingAnswer;
-
-unsafe extern "C" {
-    /// The EDITING_SERVICE_* flags of the document.
-    fn web_page_editing_services(document: *mut c_void) -> u8;
-}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TextService {
@@ -69,6 +63,8 @@ struct Misspelling {
 
 #[derive(Default, Trace)]
 pub(super) struct TextServices {
+    /// The services that the UI process offers, as EDITING_SERVICE_* flags.
+    available: Cell<u8>,
     spell_checks: Requests,
     writing_suggestions: Requests,
     text_replacements: Requests,
@@ -132,13 +128,31 @@ fn insert_replacement_text(vm: &Vm, text: &NodeCell, replacement: &Utf16String) 
     key_input::insert_replacement_text(on_main_thread(vm), document.cell(), replacement) == EventResult::Handled
 }
 
+/// What the spellchecker and the writing suggestions need to know of the page and the window, as EDITING_SERVICE_*
+/// flags.
 pub(crate) fn editing_services(document: &CppDocument) -> u8 {
-    // SAFETY: The document is live.
-    unsafe { web_page_editing_services(document.as_ptr()) }
+    let available = PageState::of_document(document).text_services.available.get();
+    match document
+        .window()
+        .is_some_and(|window| window.has_transient_activation())
+    {
+        true => available | EDITING_SERVICE_TRANSIENT_ACTIVATION,
+        false => available,
+    }
+}
+
+/// Notes whether the UI process offers the service of the page, an EDITING_SERVICE_* flag.
+#[unsafe(no_mangle)]
+pub extern "C" fn web_page_set_editing_service_available(page: PageStateRef, service: u8, is_available: bool) {
+    let available = &page.text_services.available;
+    available.set(match is_available {
+        true => available.get() | service,
+        false => available.get() & !service,
+    });
 }
 
 /// Queues the global tasks the spellchecker and the writing suggestions of the document want, as EDITING_TASK_* flags.
-fn queue_editing_tasks(vm: &Vm, document: &CppDocument, tasks: u8) {
+pub(super) fn queue_editing_tasks(vm: &Vm, document: &CppDocument, tasks: u8) {
     for task in (0..u8::BITS).map(|bit| 1 << bit).filter(|task| tasks & task != 0) {
         let captures = (document.downgrade(vm), Cell::new(task));
         queue_an_element_task(
@@ -151,8 +165,7 @@ fn queue_editing_tasks(vm: &Vm, document: &CppDocument, tasks: u8) {
                     return;
                 };
                 let task = task.get();
-                let services = editing_services(&document);
-                let tasks = document_editing::run_task(on_main_thread(vm), document.cell(), task, services);
+                let tasks = document_editing::run_task(on_main_thread(vm), document.cell(), task);
                 queue_editing_tasks(vm, &document, tasks);
                 let service = if task & (EDITING_TASK_SPELL_TYPING_CHECK | EDITING_TASK_SPELL_EXEMPT_WORD_CHECK) != 0 {
                     TextService::SpellChecking
@@ -331,62 +344,23 @@ impl PageState {
     }
 }
 
-/// Queues the global tasks the spellchecker and the writing suggestions of the document want, as EDITING_TASK_* flags.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_queue_editing_tasks(document: &LentCppCell<cpp_class::Document>, tasks: u8) {
-    queue_editing_tasks(document.vm(), &CppDocument::from_lent(document), tasks);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_did_change_selection(document: &LentCppCell<cpp_class::Document>) {
-    let document = CppDocument::from_lent(document);
+pub(super) fn request_spell_check(document: &NodeCell, request_id: u64, text: &Utf16String) {
     let vm = Vm::of_this_thread();
-    let tasks = document_editing::did_change_document_selection(on_main_thread(vm), document.cell());
-    queue_editing_tasks(vm, &document, tasks);
-}
-
-/// Tells the spellchecker and the writing suggestions that focus moved to the node, or away. The services are
-/// EDITING_SERVICE_* flags.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_did_focus(
-    document: &LentCppCell<cpp_class::Document>,
-    focused: Option<&NodeCell>,
-    services: u8,
-) {
-    let document = CppDocument::from_lent(document);
-    document_editing::did_focus(on_main_thread(Vm::of_this_thread()), document.cell(), focused, services);
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_request_spell_check(
-    document: &LentCppCell<cpp_class::Document>,
-    request_id: u64,
-    text: LentUtf16String<'_>,
-) {
-    let document = CppDocument::from_lent(document);
-    let vm = Vm::of_this_thread();
+    let document = document_of(vm, document);
     let request = Request::OfDocument(document.downgrade(vm), request_id);
-    PageState::check_spelling(PageState::of_document(&document), vm, &text.to_utf16_string(), request);
+    PageState::check_spelling(PageState::of_document(&document), vm, text, request);
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_request_writing_suggestion(
-    document: &LentCppCell<cpp_class::Document>,
-    request_id: u64,
-    text: LentUtf16String<'_>,
-    caret_offset: u32,
-) {
-    let document = CppDocument::from_lent(document);
+pub(super) fn request_writing_suggestion(document: &NodeCell, request_id: u64, text: &Utf16String, caret_offset: u32) {
     let vm = Vm::of_this_thread();
+    let document = document_of(vm, document);
     let request = Request::OfDocument(document.downgrade(vm), request_id);
-    let page = PageState::of_document(&document);
-    PageState::suggest_writing(page, vm, &text.to_utf16_string(), caret_offset, request);
+    PageState::suggest_writing(PageState::of_document(&document), vm, text, caret_offset, request);
 }
 
 /// Asks for a replacement of the word that typing `typed_code_point` into `typed_into`, the node of the active
 /// InputEventsTarget of its document, ended, if it did.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_replace_word_after_typing(typed_into: &NodeCell, typed_code_point: u32) {
+pub(super) fn replace_word_after_typing(typed_into: &NodeCell, typed_code_point: u32) {
     let vm = Vm::of_this_thread();
     let cx = on_main_thread(vm);
     let Some(word) = text_replacement::typed_word(cx, typed_into, typed_code_point) else {
@@ -527,14 +501,9 @@ pub extern "C" fn web_page_forget_accepted_spelling_words(page: PageStateRef) {
     page.text_services.accepted_spelling_words.borrow_mut().clear();
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_page_is_accepted_spelling_word(
-    document: &LentCppCell<cpp_class::Document>,
-    word: LentUtf16String<'_>,
-) -> bool {
-    let page = PageState::of_document(&CppDocument::from_lent(document));
-    let accepted_words = page.text_services.accepted_spelling_words.borrow();
-    accepted_words.contains(&word.to_utf16_string())
+pub(super) fn is_accepted_spelling_word(document: &NodeCell, word: &Utf16String) -> bool {
+    let page = PageState::of_document(&document_of(Vm::of_this_thread(), document));
+    page.text_services.accepted_spelling_words.borrow().contains(word)
 }
 
 #[unsafe(no_mangle)]

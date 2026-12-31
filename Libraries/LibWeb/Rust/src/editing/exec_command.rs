@@ -7,6 +7,7 @@
 //! execCommand() and the queryCommand*() methods of a document, and the commands that the user's edits run.
 //! https://w3c.github.io/editing/docs/execCommand/#methods-to-query-and-execute-commands
 
+use crate::page;
 use crate::stage::OnMainThread;
 
 use ak::{Utf16FlyString, Utf16String, Utf16StringUnits};
@@ -20,8 +21,7 @@ use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{
     DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES, DOCUMENT_EDITING_INSIDE_CLIPBOARD_EXEC_COMMAND,
     DOCUMENT_EDITING_INSIDE_EXEC_COMMAND, DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN,
-    DOCUMENT_EDITING_RUNNING_COMMAND_ACTION, DOCUMENT_IS_HTML_DOCUMENT,
-    DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT,
+    DOCUMENT_EDITING_RUNNING_COMMAND_ACTION, DOCUMENT_PRESERVES_SELECTION_OFFSETS_DURING_IDENTICAL_REPLACEMENT,
 };
 use crate::dom::node_ref::NodeRef;
 use crate::dom::prefix::CONTENT_EDITABLE_STATE_PLAINTEXT_ONLY;
@@ -41,6 +41,7 @@ use crate::editing::commands::{
 };
 use crate::editing::deletion::active_range_points;
 use crate::editing::document_editing;
+use crate::editing::document_editing::did_make_user_edit;
 use crate::editing::history::{self, HistoryAction, UndoStepCategory};
 use crate::editing::insertion::{InsertedHtml, insert_html};
 use crate::html::focus::focused_area;
@@ -94,10 +95,6 @@ impl Drop for EditingFlagChange {
 
 fn has_editing_flag(document: NodeRef, flag: u8) -> bool {
     document.document_core().has_editing_flag(flag)
-}
-
-fn is_html_document(document: NodeRef) -> bool {
-    document.document_core().flags() & DOCUMENT_IS_HTML_DOCUMENT != 0
 }
 
 fn is_clipboard_command(command: Utf16StringUnits<'_>) -> bool {
@@ -267,7 +264,7 @@ pub fn exec_command<E>(
     // NB: An edit a script makes on its own is not one the user would lose. Whether it edits for the user is decided
     //     here, as an input listener may consume the window's transient activation while the command runs. A
     //     clipboard action decides it in the call that performs the action, before anything runs.
-    let is_clipboard_action = is_clipboard_command(command) && is_html_document(document);
+    let is_clipboard_action = is_clipboard_command(command) && document.document_core().is_html_document();
     let _inside_script_edit_on_its_own = (!is_clipboard_action).then(|| {
         let edits_for_the_user = script_edits_for_the_user(main_thread, document);
         EditingFlagChange::new(
@@ -326,7 +323,7 @@ pub fn exec_command<E>(
     // NB: See the INTEROP note at focused_text_control(). exec_command_internal() checks whether the command is
     //     enabled for the active range only, so check whether it is enabled for the text control here.
     if let Some(control) = focused_text_control(document)
-        && is_html_document(document)
+        && document.document_core().is_html_document()
         && !has_editing_flag(document, DOCUMENT_EDITING_INSIDE_EXEC_COMMAND)
     {
         if !query_command_enabled_steps(main_thread, document, command) {
@@ -349,7 +346,7 @@ pub fn exec_command<E>(
     //     button's click handler, makes the user's edit.
     // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
     if result == Ok(true) && content_versions(document) != content_versions_before {
-        hooks::did_make_user_edit(main_thread, document);
+        did_make_user_edit(main_thread, document);
     }
     result.map_err(|NotAnHtmlDocument| ExecCommandError::NotAnHtmlDocument)
 }
@@ -391,7 +388,7 @@ pub(crate) fn insert_text_for_the_user(
 
 /// Runs `command` with `value` as the user's edit of `user_input_type`, if any, deleting `deletion_range` or inserting
 /// `pasted_fragment`, if given, as execCommand() does from the check whether the document is an HTML document on.
-/// `services` says what C++ knows of the services that the spellchecker and the writing suggestions use, see
+/// `services` says what the page knows of the services that the spellchecker and the writing suggestions use, see
 /// EDITING_SERVICE_*.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_user_edit(
@@ -420,13 +417,8 @@ pub(crate) fn run_user_edit(
             ak::dbgln!("Editing resulted in exception: execCommand is only supported on HTML documents");
         }
         // NB: A command can succeed without changing anything, such as a deletion at the start of the editing host.
-        // OPTIMIZATION: Only the first edit of a document that a script does not make on its own notes anything.
-        Ok(true)
-            if content_versions(document) != content_versions_before
-                && !document.document_core().had_user_edits()
-                && !has_editing_flag(document, DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN) =>
-        {
-            hooks::did_make_user_edit(main_thread, document);
+        Ok(true) if content_versions(document) != content_versions_before => {
+            did_make_user_edit(main_thread, document);
         }
         Ok(_) => {}
     }
@@ -477,7 +469,7 @@ fn exec_command_internal(
     pasted_fragment: Option<NodeRef>,
 ) -> Result<bool, NotAnHtmlDocument> {
     // AD-HOC: This is not directly mentioned in the spec, but all major browsers limit editing API calls to HTML documents
-    if !is_html_document(document) {
+    if !document.document_core().is_html_document() {
         return Err(NotAnHtmlDocument);
     }
 
@@ -854,7 +846,7 @@ fn run_command(
             {
                 super::composition::did_insert_composition_text(main_thread, insertion_start, end);
             }
-            hooks::queue_user_edit_tasks(main_thread, document, tasks);
+            page::queue_editing_tasks(document, tasks);
             // NB: The input event is a trusted event named "input" that bubbles, using InputEvent, whose isComposing
             //     attribute says whether an input method is composing in the document.
             dispatch::fire_input_event(main_thread, editing_host, input_type.raw_identity(), data);
@@ -1015,7 +1007,7 @@ pub fn query_command(
     let command = command.as_units();
 
     // AD-HOC: This is not directly mentioned in the spec, but all major browsers limit editing API calls to HTML documents
-    if !is_html_document(document) {
+    if !document.document_core().is_html_document() {
         return Err(NotAnHtmlDocument);
     }
 
@@ -1052,7 +1044,7 @@ pub fn query_command_value(
     let (mut main_thread, document) = crate::dom::bindings::main_thread_and_node(cx, document);
 
     // AD-HOC: This is not directly mentioned in the spec, but all major browsers limit editing API calls to HTML documents
-    if !is_html_document(document) {
+    if !document.document_core().is_html_document() {
         return Err(NotAnHtmlDocument);
     }
 

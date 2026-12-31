@@ -28,7 +28,10 @@ use crate::render_state::DocumentHost;
 use crate::stage::MainThread;
 use crate::svg::attribute_parser::parse_svg_number_percentage;
 use crate::svg::paint_servers::referenced_id;
+use crate::svg::path_parser::parse_utf16_path;
+use crate::svg::referrers::{ReferencingStyle, set_referenced_resource_ids};
 use crate::svg::svg_length_value::{LengthValue, parse_css_length_value};
+use std::sync::Arc;
 
 /// A parsed `<number>`, `<length>` or `<percentage>` as layout reads it, or none for any other value, like one with a
 /// math function.
@@ -162,18 +165,19 @@ fn text_length(element: Element<'_>) -> Option<FfiSvgLengthValue> {
 }
 
 /// The atom of the id that the href of `element` names, as the style mirror's id index answers for it, or zero where
-/// it names none.
+/// it names none. Notes the id that the href of a `<textPath>` names.
 fn reference_fragment_atom(main_thread: &mut MainThread<'_>, host: &DocumentHost, element: NodeRef) -> u32 {
-    let Some(id) = referenced_id(main_thread, element) else {
-        return 0;
-    };
-    let id = ak::Utf16FlyString::from_utf16(&id);
+    let id = referenced_id(main_thread, element).map(|id| ak::Utf16FlyString::from_utf16(&id));
+    if element.class_id() == NodeClassId::SVGTextPathElement {
+        let ids = id.clone().filter(|_| element.is_connected()).into_iter().collect();
+        set_referenced_resource_ids(main_thread, element, ReferencingStyle::Href, ids);
+    }
     // SAFETY: The name is a live Utf16FlyString.
-    unsafe { host_atoms::intern(host, id.raw_identity()) }.0
+    id.map_or(0, |id| unsafe { host_atoms::intern(host, id.raw_identity()) }.0)
 }
 
-/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’ of a `<textPath>`, and the
-/// element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
+/// Writes the ‘textLength’ and ‘lengthAdjust’ of a text content element, the ‘startOffset’, ‘path’ and ‘side’ of a
+/// `<textPath>`, and the element that the href of a `<textPath>` or a `<pattern>` names into `facts`.
 pub(crate) fn write_text_facts(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
@@ -209,6 +213,14 @@ pub(crate) fn write_text_facts(
                     is_percentage,
                 }
             });
+        // https://svgwg.org/svg2-draft/text.html#TextPathElementPathAttribute
+        facts.rarer_mut().text_path_path = attribute_in_no_namespace(view, ak::fly_string_raw!("path"))
+            .and_then(|value| parse_utf16_path(&code_units(value.units()), true))
+            .filter(|path| !path.is_empty())
+            .map(|path| Arc::new(path.to_gfx_path()));
+        // https://svgwg.org/svg2-draft/text.html#TextPathElementSideAttribute
+        facts.rarer_mut().text_path_is_on_right_side = attribute_in_no_namespace(view, ak::fly_string_raw!("side"))
+            .is_some_and(|value| units_equal_ascii(value.units(), "right"));
     }
 }
 
@@ -228,6 +240,10 @@ pub(crate) fn attribute_change_steps(
         ak::fly_string_raw!("x") | ak::fly_string_raw!("y") | ak::fly_string_raw!("dx") | ak::fly_string_raw!("dy") => {
             element.class_id().is_a(NodeClassId::SVGTextPositioningElement)
         }
+        ak::fly_string_raw!("href")
+        | ak::fly_string_raw!("path")
+        | ak::fly_string_raw!("side")
+        | ak::fly_string_raw!("startOffset") => element.class_id() == NodeClassId::SVGTextPathElement,
         _ => false,
     };
     if affects_layout {

@@ -850,6 +850,7 @@ pub struct FfiStyleRecordHostCallbacks {
     pub shell_style_changed: unsafe extern "C" fn(
         *mut c_void,
         *mut c_void,
+        NodeKind,
         u64,
         *const crate::css::computed_value_views::StyleRecordGroups,
         bool,
@@ -1058,6 +1059,9 @@ impl FreedSubtree {
         }
     }
 }
+
+/// How many entries of the run cache a sweep drops at least before the pool frees them.
+const MINIMUM_ENTRIES_DROPPED_ON_ANOTHER_THREAD: usize = 32;
 
 const MAXIMUM_PRE_ORDER_LABEL_STRIDE: u64 = 1 << 32;
 
@@ -1567,6 +1571,7 @@ pub(crate) struct LayoutNodeArena {
     /// once it is over, or `None` while none runs.
     queued_box_presence: Option<Vec<BoundNode>>,
     pub(crate) suppresses_viewport_scrolling: bool,
+    pub(crate) force_dark_enabled: bool,
     /// Depth of synchronous layout passes, including their commits, on the stack.
     active_layout_pass_depth: u32,
     /// The viewport the last layout tree build placed, invalid once that box is freed.
@@ -1848,6 +1853,7 @@ impl LayoutNodeArena {
             box_presence_host: None,
             queued_box_presence: None,
             suppresses_viewport_scrolling: false,
+            force_dark_enabled: false,
             active_layout_pass_depth: 0,
             layout_root: (NodeSlotId::INVALID),
             pending_rebuilt_subtree_roots: Vec::new(),
@@ -2011,7 +2017,7 @@ impl LayoutNodeArena {
     /// previous sweep, or can still age out. Stale entries survive until commit so inline layout can reuse their
     /// undamaged line prefixes.
     pub(crate) fn sweep_stale_fc_run_cache_entries(&self, store: &mut super::fc_run_cache::FcRunCacheStore) {
-        store.sweep_pending_entries(
+        let dropped = store.sweep_pending_entries(
             |slot, validity| {
                 let Some(metadata) = self.slot_metadata.get(slot as usize) else {
                     return false;
@@ -2025,6 +2031,12 @@ impl LayoutNodeArena {
             |box_, entry| entry.holds_committed_fragments(self, box_),
             self.layout_pass_count(),
         );
+        // OPTIMIZATION: Freeing the entries takes longer than finding them, and nothing waits for their memory.
+        if dropped.len() >= MINIMUM_ENTRIES_DROPPED_ON_ANOTHER_THREAD
+            && let Some(pool) = self.with_style_store(crate::css::style::RetainedState::started_style_layout_pool)
+        {
+            pool.spawn(move || drop(dropped));
+        }
     }
 
     /// Checks that the calling thread may reach the arena: the Render thread, which the arena's render state lives
@@ -5879,6 +5891,10 @@ impl LayoutNodeArena {
             }
             Arc::make_mut(&mut self.replaced_paint_facts).insert(row, facts.clone());
             self.paint_fact_writes += 1;
+            if matches!(&facts, ReplacedPaintFacts::Image(image) if matches!(image.content, crate::painting::image_content::ImageContent::Captured(_)))
+            {
+                self.request_ink_overflow_recalculation(row);
+            }
             self.note_paint_change_for_repaint(row, paint_change);
         }
     }
@@ -5934,13 +5950,41 @@ impl LayoutNodeArena {
         let mut cursor = Some(id);
         while let Some(row) = cursor {
             cursor = self.next_row_sharing_dom_node_with(id, row);
-            if self.data(row).dom_paint_facts.get() == facts {
+            let changed_facts = self.data(row).dom_paint_facts.get() ^ facts;
+            if changed_facts == 0 {
                 continue;
             }
             self.write_shape(row).set_dom_paint_facts(facts);
             any_changed = true;
             use crate::painting::record::change_ticks::RowPaintChange;
             self.note_paint_change_for_repaint(row, RowPaintChange::HIT_TESTING | RowPaintChange::SCROLL_METADATA);
+            if changed_facts & DomPaintFact::CapturedInAViewTransition as u8 != 0 {
+                let mut captured_with_row = vec![row];
+                // The top layer is captured with the document element, so its boxes come and go with it. They are beside
+                // it, or beside the anonymous wrapper it is in.
+                if crate::painting::style_queries::is_document_element(self, row) {
+                    let mut beside = row;
+                    while let Some(parent) = self.node_parent_if_live(beside) {
+                        if self.node_kind_if_live(parent) == Some(NodeKind::Viewport) {
+                            captured_with_row.extend(PaintRead::children(self, parent).filter(|&child| child != row));
+                            break;
+                        }
+                        beside = parent;
+                    }
+                }
+                // NB: A captured element is a stacking context and a backdrop root, and flattens what is in it.
+                self.note_visual_context_box_dirty(
+                    row,
+                    crate::painting::visual_context::dirty::VisualContextBoxDirtyKind::StyleStructuralChange,
+                );
+                // NB: Whether a recording leaves out a stacking context is part of its plan, as its paint order is.
+                for captured in captured_with_row {
+                    self.note_paint_change_for_repaint(
+                        captured,
+                        RowPaintChange::ORDER | RowPaintChange::EVERYTHING_IT_PAINTS,
+                    );
+                }
+            }
         }
         any_changed
     }
@@ -7430,17 +7474,23 @@ impl LayoutNodeArena {
 
     /// Whether `slot` is in the contents of a box that skips them, or that did as it was last laid out.
     pub(crate) fn is_in_skipped_contents(&self, slot: NodeSlotId) -> bool {
-        self.boxes_skipping_contents_around(slot).next().is_some() || self.awaits_layout_in_shown_contents(slot)
+        self.boxes_skipping_contents_around(slot).next().is_some()
+            || self.auto_box_awaiting_layout_of_contents(slot).is_some()
     }
 
-    /// Whether `slot` is a box in the contents of an element with content-visibility: auto that shows them from the next
-    /// layout on.
-    fn awaits_layout_in_shown_contents(&self, slot: NodeSlotId) -> bool {
+    pub(crate) fn outermost_box_skipping_contents_around(&self, slot: NodeSlotId) -> Option<NodeSlotId> {
+        let outermost = self.boxes_skipping_contents_around(slot).last();
+        self.auto_box_awaiting_layout_of_contents(outermost.unwrap_or(slot))
+            .or(outermost)
+    }
+
+    /// The box with content-visibility: auto around `slot` whose contents show from the next layout on.
+    fn auto_box_awaiting_layout_of_contents(&self, slot: NodeSlotId) -> Option<NodeSlotId> {
         if !self.may_skip_contents
             || !self.slot_is_live(slot)
             || !super::node_facts::kind_is_box(self.data(slot).kind.get())
         {
-            return false;
+            return None;
         }
         let rows = self.paintable_rows();
         let nearest_laid_out = core::iter::successors(Some(slot), |&slot| {
@@ -7448,7 +7498,7 @@ impl LayoutNodeArena {
             (!parent.is_invalid()).then_some(parent)
         })
         .find(|&slot| rows.paintable_row_is_populated(slot));
-        nearest_laid_out.is_some_and(|row| {
+        nearest_laid_out.filter(|&row| {
             row != slot
                 && self
                     .style_view(row)
@@ -8209,7 +8259,7 @@ impl LayoutNodeArena {
     /// needs the root element's box for. A row the build freed again is left out. Where no box was
     /// ever given a scroll snap type, none of them snaps, and the document has no snapped areas for
     /// them to forget, so it takes none.
-    pub(crate) fn take_built_scroll_containers(&mut self) -> Vec<super::formatting_context::FfiBuiltScrollContainer> {
+    pub(crate) fn take_built_scroll_containers(&mut self) -> Vec<super::formatting_context::BuiltScrollContainer> {
         let mut built = std::mem::take(&mut self.built_scroll_containers);
         if !self.may_have_scroll_snap_areas {
             built.clear();
@@ -8221,7 +8271,7 @@ impl LayoutNodeArena {
             .filter(|&slot| self.slot_is_live(slot))
             .map(|slot| {
                 let axes = crate::painting::scroll_snap::snap_axes_of_scroll_container(self, slot);
-                super::formatting_context::FfiBuiltScrollContainer {
+                super::formatting_context::BuiltScrollContainer {
                     slot,
                     is_scroll_snap_container: axes.x || axes.y,
                 }
@@ -8308,8 +8358,7 @@ pub(crate) struct NodeAllocation {
     pub(crate) slot: NodeSlotId,
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_set_node_needs_compositor_animation_frame(
+pub(crate) fn set_node_needs_compositor_animation_frame(
     host: &DocumentHost,
     id: NodeSlotId,
     kind: super::node_data::CompositorAnimationFrameKind,

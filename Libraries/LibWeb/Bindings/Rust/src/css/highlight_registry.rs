@@ -14,9 +14,7 @@ use ak::Utf16String;
 use libjs_rust::api::{Gc, GcRefCell, Map, MarkedVec, RecordedCell, Trace, Value, Vm};
 use libweb_rust::dom::bindings::{InterfaceObjectRef, OnMainThreadByContract, RangeCell};
 use libweb_rust::dom::cssom_view::range_client_rects_contain_point;
-use libweb_rust::dom::document_highlights::{
-    self, CustomHighlight, HighlightRegistryOps, register_highlight_registry_ops,
-};
+use libweb_rust::dom::document_highlights::{self, CustomHighlight, HighlightRegistryOps};
 use libweb_rust::dom::node::NodeCell;
 use libweb_rust::dom::range::{AbstractRangeRef, range_is_invalid_static_range};
 use libweb_rust::html::mouse_selection::point_is_in_viewport_outside_other_shadow_trees;
@@ -34,6 +32,7 @@ use crate::bindings::maplike::{Maplike, WritableMaplike};
 use crate::bindings::setlike::WorldEntries;
 use crate::bindings::world::BrandedCallContext;
 use crate::dom::abstract_range::AnyAbstractRange;
+use crate::dom::document::CppDocument;
 
 /// The dictionary HighlightsFromPointOptions of CSS/HighlightRegistry.idl.
 pub(crate) struct HighlightsFromPointOptions<'vm> {
@@ -71,13 +70,11 @@ pub(crate) struct HighlightRegistry {
 
 impl Wrappable for HighlightRegistry {}
 
-/// Registers how the highlights of a document read its registry, which each agent does as it starts.
-pub(crate) fn register() {
-    register_highlight_registry_ops(HighlightRegistryOps {
-        contains_range,
-        for_each_highlight_in_stacking_order,
-    });
-}
+/// How the highlights of a document read its registry.
+pub(crate) const HOOKS: HighlightRegistryOps = HighlightRegistryOps {
+    contains_range,
+    for_each_highlight_in_stacking_order,
+};
 
 fn contains_range(registry: InterfaceObjectRef, range: NonNull<RangeCell>) -> bool {
     interface_cell(&registry)
@@ -119,20 +116,18 @@ impl HighlightRegistry {
     }
 
     /// The registry of `document`, which is made the first time it is asked for.
-    pub(crate) fn of_document(cx: &BrandedCallContext<'_>, document: CppCell) -> Ref<Self> {
-        // SAFETY: The document is live.
-        let node = unsafe { document.as_ptr().cast::<NodeCell>().as_ref() }.expect("a document is not null");
-        if let Some(registry) = document_highlights::highlight_registry(cx, node) {
+    pub(crate) fn of_document(cx: &BrandedCallContext<'_>, document: CppDocument) -> Ref<Self> {
+        if let Some(registry) = document_highlights::highlight_registry(cx, document.cell()) {
             return interface_cell(&registry).object();
         }
-        let registry = Self::create(cx.vm(), document);
-        document_highlights::set_highlight_registry(cx, node, interface_object_ref(registry));
+        let registry = Self::create(cx.vm(), &document);
+        document_highlights::set_highlight_registry(cx, document.cell(), interface_object_ref(registry));
         registry
     }
 
-    fn create(vm: &Vm, document: CppCell) -> Ref<Self> {
+    fn create(vm: &Vm, document: &CppDocument) -> Ref<Self> {
         let registry = allocate(vm, |_| Self {
-            document,
+            document: document.as_cell().clone(),
             this: RecordedCell::new(None),
             highlights: GcRefCell::new(Vec::new()),
             map_entries: WorldEntries::default(),

@@ -11,7 +11,7 @@
 use super::arrivals::queue_change_of_document;
 use super::boundary::StyleChange;
 use super::bridge::{
-    AnimationOverlayPublication, AnimationOverlayPublicationInput, FfiDemandedPseudoElement, FfiRecordDemand,
+    AnimationOverlayPublication, AnimationOverlayPublicationInput, ElementRecordDemand, FfiDemandedPseudoElement,
     PseudoElementRecordDemand, animation_working_set_changes_installed_style, host_record_identity,
     publish_sampled_animation_overlays_in_engine, retain_host_record,
 };
@@ -19,11 +19,11 @@ use super::computed_style_read::{display_is_none, has_animated_overlay, is_in_di
 use super::custom_property_environments::environment_identity;
 use super::document_style::{
     is_in_style_stabilization_epoch, is_in_style_stabilization_feedback_epoch,
-    note_animated_custom_properties_moved_in_stabilization_epoch,
+    note_animated_custom_properties_moved_in_stabilization_epoch, transition_generation,
 };
 use super::engine_calls::{
-    EngineWrite, answer_pseudo_element_record_demand, element_custom_property_environments, queue,
-    style_engine_answer_record_demand, with_engine,
+    EngineWrite, answer_element_record_demand, answer_pseudo_element_record_demand,
+    element_custom_property_environments, queue, with_engine,
 };
 use super::fast_hash::FastMap;
 use super::index::StyleAtomID;
@@ -33,14 +33,18 @@ use super::scope_sheets::layout_node_arena_host;
 use super::sheet_input;
 use super::style_nodes::node_for_style_node;
 use super::{StyleNodeID, StyleRecordView, TransitionBaseline, TransitionBaselines};
+use crate::animations::animated_style_updates::{
+    animations_of, clear_needs_animated_style_update, needs_animated_style_update,
+};
 use crate::animations::animation::OwningElement;
 use crate::animations::animation_effect;
-use crate::animations::effect::{AnimationEffectCell, EffectHandle};
+use crate::animations::effect::EffectHandle;
 use crate::animations::element_animations::{AnimationOwnerSlot, StyleEngineTarget, ensure_element_animations};
 use crate::animations::ffi::{
-    AnimationRoots, CssAnimationApplication, TransitionStep, adopt_lane_transitions, apply_css_animation_definitions,
+    CssAnimationApplication, TransitionStep, adopt_lane_transitions, apply_css_animation_definitions,
     commit_provisional_transitions, describe_sampled_effects, run_transition_step,
 };
+use crate::animations::host_effects::AnimationRoots;
 use crate::animations::keyframes::ResourceContext;
 use crate::animations::provisional_transitions::TransitionTarget;
 use crate::animations::timeline_host::{default_document_timeline, document_animations};
@@ -72,8 +76,9 @@ use crate::dom::element_style::{
     set_style_uses_tree_counting_function,
 };
 use crate::dom::entry_node::EntryNode;
-use crate::dom::hooks::with_temporary_execution_context;
+use crate::dom::event_listeners::request_rendering_update;
 use crate::dom::node::NodeCell;
+use crate::dom::node_object_hooks::with_temporary_execution_context;
 use crate::dom::node_ref::NodeRef;
 use crate::layout::node_data::NodeSlotId;
 use crate::render_state::{ArenaChange, BegunRead, DocumentHost};
@@ -84,18 +89,10 @@ use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-#[repr(C)]
-pub struct FfiTransitionStepFacts {
-    pub transition_generation: u64,
-    pub has_last_animation_frame_timestamp: bool,
-    pub needs_animated_style_update: bool,
-    pub is_in_rendering_update: bool,
-}
-
 unsafe extern "C" {
     fn web_css_timeline_declarations_generation(document: &NodeCell) -> u64;
-    fn web_css_transition_step_facts(document: &NodeCell) -> FfiTransitionStepFacts;
-    fn web_css_request_frame_for_started_transitions(document: &NodeCell, needed_animated_style_update: bool);
+    /// Whether the event loop is updating the rendering of `document`, or has an update of it in flight.
+    fn web_css_is_in_rendering_update(document: &NodeCell) -> bool;
     /// Runs `run` with the document's side of the environment that styles compute in, which lives for the call.
     fn web_css_with_style_computation_environment(
         document: &NodeCell,
@@ -198,12 +195,12 @@ impl StyleComputer {
         }
     }
 
-    fn begin_style_update(&self) {
+    pub(super) fn begin_style_update(&self) {
         self.style_update_depth.set(self.style_update_depth.get() + 1);
         self.note_style_change();
     }
 
-    fn end_style_update(&self) {
+    pub(super) fn end_style_update(&self) {
         let depth = self.style_update_depth.get();
         assert!(depth > 0);
         self.style_update_depth.set(depth - 1);
@@ -220,13 +217,13 @@ impl StyleComputer {
         self.style_change_generation.get()
     }
 
-    fn begin_inheritance_chain_read(&self) {
+    pub(super) fn begin_inheritance_chain_read(&self) {
         self.inheritance_chain_read_depth
             .set(self.inheritance_chain_read_depth.get() + 1);
         self.note_style_change();
     }
 
-    fn end_inheritance_chain_read(&self) {
+    pub(super) fn end_inheritance_chain_read(&self) {
         let depth = self.inheritance_chain_read_depth.get();
         assert!(depth > 0);
         self.inheritance_chain_read_depth.set(depth - 1);
@@ -245,7 +242,11 @@ impl StyleComputer {
         }
     }
 
-    fn update_viewport_rect(&self, viewport_rect: FfiCssPixelRect) {
+    pub(super) fn viewport_rect(&self) -> FfiCssPixelRect {
+        self.viewport_rect.get()
+    }
+
+    pub(super) fn update_viewport_rect(&self, viewport_rect: FfiCssPixelRect) {
         if self.viewport_rect.replace(viewport_rect) != viewport_rect {
             self.viewport_environment_version
                 .set(self.viewport_environment_version.get() + 1);
@@ -486,41 +487,8 @@ pub(crate) fn republish_element_custom_property_environments(
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_begin_style_update_scope(host: &DocumentHost) {
-    host.engine_memo().style_computer.begin_style_update();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_style_update_scope(host: &DocumentHost) {
-    host.engine_memo().style_computer.end_style_update();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_begin_inheritance_chain_read(host: &DocumentHost) {
-    host.engine_memo().style_computer.begin_inheritance_chain_read();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_end_inheritance_chain_read(host: &DocumentHost) {
-    host.engine_memo().style_computer.end_inheritance_chain_read();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_update_viewport_rect(host: &DocumentHost, viewport_rect: &FfiCssPixelRect) {
-    host.engine_memo().style_computer.update_viewport_rect(*viewport_rect);
-}
-
-/// Whether `viewport_rect` is the viewport that styles resolve viewport units against.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_viewport_rect_is(host: &DocumentHost, viewport_rect: &FfiCssPixelRect) -> bool {
-    host.engine_memo().style_computer.viewport_rect.get() == *viewport_rect
-}
-
 /// The environment as a compositor animation request names it: the document's version and the viewport's.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_style_environment_version_for_sharing(document: EntryNode<'_>) -> u64 {
-    let (_, document) = document.enter();
+pub(crate) fn style_environment_version_for_sharing(document: NodeRef) -> u64 {
     let host = sheet_input::host_of(document);
     let viewport_version = host.engine_memo().style_computer.viewport_environment_version.get();
     document.document_core().style_environment_version() ^ (viewport_version << 32)
@@ -561,11 +529,6 @@ pub extern "C" fn style_engine_end_style_record_view_epoch(host: &DocumentHost) 
     if depth.get() == 0 {
         host.queue_change(ArenaChange::Style(StyleChange::EndStyleRecordViewEpoch));
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_css_sweep_custom_property_environments(host: &DocumentHost) {
-    host.engine_memo().style_computer.sweep_custom_property_environments();
 }
 
 /// https://drafts.csswg.org/css-transitions-2/#defining-before-change-style
@@ -667,11 +630,6 @@ pub(super) fn commit_transition_stabilization_epoch(document: NodeRef, host: &Do
     if style_computer.transition_baselines_recorded.take() {
         host.queue_change(ArenaChange::Style(StyleChange::ReleaseTransitionBaselines));
     }
-}
-
-fn animations_of(document: NodeRef) -> *mut crate::animations::document_animations::DocumentAnimations {
-    // SAFETY: The document is live, and the reference ends here.
-    std::ptr::from_mut(unsafe { document_animations(document.as_host_pointer()) })
 }
 
 fn owning_element(target: AbstractElement) -> OwningElement {
@@ -793,10 +751,10 @@ impl AnimationSample {
             set_style_uses_attr_css_function(element);
         }
         if result.substitution_marks & SUBSTITUTION_MARK_IF != 0 {
-            set_style_uses_if_css_function(element);
+            set_style_uses_if_css_function(main_thread, element);
         }
         if result.substitution_marks & SUBSTITUTION_MARK_CUSTOM_FUNCTION != 0 {
-            set_style_uses_custom_function(element);
+            set_style_uses_custom_function(main_thread, element);
         }
         if result.outcome == HostAnimationSampleOutcome::Evaluated && result.uses_tree_counting_function {
             set_style_uses_tree_counting_function(element);
@@ -881,7 +839,7 @@ pub(crate) fn refresh_animations_into_each(
     }
 }
 
-fn compute_style_for_animation_commit(
+pub(crate) fn compute_style_for_animation_commit(
     main_thread: &mut MainThread<'_>,
     host: &DocumentHost,
     read: &BegunRead,
@@ -912,33 +870,6 @@ fn compute_style_for_animation_commit(
     });
     sample.finish(main_thread, read, &result);
     working_set
-}
-
-/// # Safety
-///
-/// `effects` must point to `count` effects the caller holds references to. The caller destroys the working set.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_css_compute_style_for_animation_commit(
-    element: EntryNode<'_>,
-    read: &BegunRead,
-    effects: *const *const c_void,
-    count: usize,
-) -> *mut AnimationWorkingSet {
-    let (mut main_thread, element) = element.enter();
-    // SAFETY: Guaranteed by the caller.
-    let effects: Vec<_> = unsafe { ak::slice_from_raw_parts(effects, count) }
-        .iter()
-        .map(|effect| unsafe { EffectHandle::retained_from_host(effect.cast::<AnimationEffectCell>()) })
-        .collect();
-    let host = layout_node_arena_host(element.document(), true).expect("a document makes its layout node arena");
-    let target = AbstractElement::of_element(element);
-    Box::into_raw(Box::new(compute_style_for_animation_commit(
-        &mut main_thread,
-        host,
-        read,
-        target,
-        &effects,
-    )))
 }
 
 pub(crate) fn compute_css_keyframe_values(
@@ -1074,7 +1005,7 @@ fn invalidate_animated_custom_property_readers(
 pub(crate) fn record_published_style_to_recompute(main_thread: &MainThread<'_>, element: NodeRef) {
     if let Some((host, node)) = host_of(main_thread, element).zip(element.style_node_id()) {
         let change = StyleChange::RecordDerivedElementStyleInput {
-            node: Some(node),
+            node,
             reaction: STYLE_REACTION_PUBLISHED_STYLE | STYLE_REACTION_RECOMPUTE_STYLE,
             inherited_style_groups: 0,
         };
@@ -1311,8 +1242,7 @@ pub extern "C" fn rust_css_adopt_lane_transitions(document: EntryNode<'_>) {
     let Some(host) = layout_node_arena_host(document, false) else {
         return;
     };
-    // SAFETY: The document is live.
-    let generation = unsafe { web_css_transition_step_facts(document.cell()) }.transition_generation;
+    let generation = transition_generation(document);
     // Starting and canceling transitions settles their promises in the document's realm. The rendering update runs
     // their reactions once every document took in what its lanes did.
     with_temporary_execution_context(&mut main_thread, document, |main_thread| {
@@ -1360,7 +1290,9 @@ fn start_needed_transitions(
 ) -> Option<AnimationWorkingSet> {
     let document = target.element.document();
     // SAFETY: The document is live.
-    let facts = unsafe { web_css_transition_step_facts(document.cell()) };
+    let is_in_rendering_update = unsafe { web_css_is_in_rendering_update(document.cell()) };
+    let generation = transition_generation(document);
+    let needed_animated_style_update = needs_animated_style_update(document);
 
     // NB: We know that a DocumentTimeline's current time is always in milliseconds
     let current_time = default_document_timeline(document.as_host_pointer()).current_time()?;
@@ -1371,13 +1303,13 @@ fn start_needed_transitions(
     //         stretch, the last rendering update is long past, and taking its time would start a transition with its
     //         delay already elapsed.
     let mut style_change_event_time = current_time.value;
-    if !facts.is_in_rendering_update {
+    if !is_in_rendering_update {
         let event = &host.engine_memo().style_computer.style_change_event_outside_rendering;
         let (_, time) = event
             .get()
-            .filter(|&(generation, _)| generation == facts.transition_generation)
-            .unwrap_or_else(|| (facts.transition_generation, current_high_resolution_time(document)));
-        event.set(Some((facts.transition_generation, time)));
+            .filter(|&(event_generation, _)| event_generation == generation)
+            .unwrap_or_else(|| (generation, current_high_resolution_time(document)));
+        event.set(Some((generation, time)));
         style_change_event_time = style_change_event_time.max(time);
     }
 
@@ -1388,9 +1320,10 @@ fn start_needed_transitions(
         target: owning_element(target),
         animations: ensure_element_animations(target.element),
         slot: AnimationOwnerSlot::of(target.pseudo_element),
-        has_last_animation_frame_timestamp: facts.has_last_animation_frame_timestamp,
+        // SAFETY: The document is live, and the borrow ends here.
+        has_last_animation_frame_timestamp: unsafe { &*animations_of(document) }.last_frame_timestamp.is_some(),
         style_change_event_time,
-        generation: facts.transition_generation,
+        generation,
         custom_property_overlay: overlay.as_deref(),
         host,
         read,
@@ -1429,9 +1362,9 @@ fn start_needed_transitions(
         if outcome.started_transitions {
             // NB: Construction does not invalidate animated style because the effects were just evaluated. Request the
             //     first animation frame directly so timeline updates can schedule subsequent animated style updates.
-            // SAFETY: The document is live.
-            unsafe {
-                web_css_request_frame_for_started_transitions(document.cell(), facts.needs_animated_style_update);
+            request_rendering_update(main_thread, document);
+            if !needed_animated_style_update {
+                clear_needs_animated_style_update(document);
             }
         }
         Some(working_set)
@@ -1467,10 +1400,7 @@ fn starting_style(
             let demand = PseudoElementRecordDemand::StartingStyle;
             answer_pseudo_element_record_demand(host, read, node, demand, demanded, StyleAtomID(0))
         }
-        None => {
-            let demand = FfiRecordDemand::ElementStartingStyle as u32;
-            style_engine_answer_record_demand(host, read, node.raw(), demand)
-        }
+        None => return answer_element_record_demand(host, read, node, ElementRecordDemand::ElementStartingStyle),
     };
     // SAFETY: The engine holds the record it answers.
     unsafe { retain_host_record(answer.record.host_record.cast()) }

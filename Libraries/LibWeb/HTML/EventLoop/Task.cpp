@@ -15,6 +15,7 @@
 #include <LibWeb/HTML/HTMLMediaElement.h>
 #include <LibWeb/HTML/Scripting/Environments.h>
 #include <LibWeb/HTML/Window.h>
+#include <LibWeb/Platform/EventLoopPlugin.h>
 #include <LibWeb/SVG/SVGDecodedImageData.h>
 
 namespace Web::HTML {
@@ -178,7 +179,7 @@ public:
             rust_html_drop_node_task_steps(m_steps);
     }
 
-    void run(Node& node) { rust_html_run_node_task_steps(&node, exchange(m_steps, nullptr)); }
+    void run(Node& node, Node* other = nullptr) { rust_html_run_node_task_steps(&node, other, exchange(m_steps, nullptr)); }
 
 private:
     void* m_steps { nullptr };
@@ -186,14 +187,15 @@ private:
 
 }
 
-void web_html_queue_a_global_task(Node* node, TaskSource task_source, void* steps, void* discard_steps)
+u64 web_html_queue_a_global_task(Node* node, Node* other, TaskSource task_source, void* steps, void* discard_steps)
 {
     auto create_steps = [&](void* steps) {
-        return GC::create_function(GC::Heap::the(), GC::captures(*node, OwnedNodeTaskSteps { steps }), [](Node& node, OwnedNodeTaskSteps& steps) {
-            steps.run(node);
+        return GC::create_function(GC::Heap::the(), GC::captures(*node, GC::Ptr { other }, OwnedNodeTaskSteps { steps }), [](Node& node, GC::Ptr<Node>& other, OwnedNodeTaskSteps& steps) {
+            steps.run(node, other.ptr());
         });
     };
-    HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), HTML::relevant_settings_object(*node), create_steps(steps), HTML::Task::Priority::Normal, discard_steps ? create_steps(discard_steps).ptr() : nullptr);
+    auto task_id = HTML::queue_global_task(static_cast<HTML::Task::Source>(task_source), HTML::relevant_settings_object(*node), create_steps(steps), HTML::Task::Priority::Normal, discard_steps ? create_steps(discard_steps).ptr() : nullptr);
+    return task_id.value();
 }
 
 // https://html.spec.whatwg.org/multipage/webappapis.html#queue-a-task
@@ -202,6 +204,24 @@ void web_html_queue_a_task_without_a_document(Node* node, TaskSource task_source
     HTML::queue_a_task(static_cast<HTML::Task::Source>(task_source), nullptr, nullptr, GC::create_function(GC::Heap::the(), GC::captures(*node, OwnedNodeTaskSteps { steps }), [](Node& node, OwnedNodeTaskSteps& steps) {
         steps.run(node);
     }));
+}
+
+void web_html_defer_steps_of_document(Node* document, void* steps)
+{
+    Platform::EventLoopPlugin::the().deferred_invoke(GC::create_function(GC::Heap::the(), GC::captures(*document, OwnedNodeTaskSteps { steps }), [](Node& document, OwnedNodeTaskSteps& steps) {
+        auto scope_guard = SVG::ScopedSVGImageDocument::create_if_needed(document.document(), SVG::ScopedSVGImageDocument::FrameRequests::Suppress);
+        steps.run(document);
+    }));
+}
+
+int web_html_allocate_unique_task_source()
+{
+    return HTML::unique_task_source_allocator().allocate();
+}
+
+void web_html_deallocate_unique_task_source(int task_source)
+{
+    HTML::unique_task_source_allocator().deallocate(task_source);
 }
 
 // https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task

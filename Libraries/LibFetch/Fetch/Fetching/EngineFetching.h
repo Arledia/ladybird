@@ -77,7 +77,7 @@ void set_sec_fetch_dest_header(Infrastructure::Request&);
 void set_sec_fetch_mode_header(Infrastructure::Request&);
 void set_sec_fetch_site_header(Infrastructure::Request&);
 void set_sec_fetch_user_header(Infrastructure::Request&);
-void append_fetch_metadata_headers_for_request(Infrastructure::Request&);
+FETCH_API void append_fetch_metadata_headers_for_request(Infrastructure::Request&);
 void append_user_agent_client_hints_for_request(Infrastructure::Request&);
 
 FETCH_API Utf16String network_request_failed_error_message(Optional<StringView> error_message);
@@ -96,6 +96,7 @@ FETCH_API void set_urls_that_bypass_http_memory_cache(RefPtr<URLSet const>);
 FETCH_API void set_urls_readable_by_origin(URL::Origin const&, RefPtr<URLSet const>);
 FETCH_API bool http_memory_cache_enabled();
 FETCH_API void clear_http_memory_cache_entries();
+FETCH_API void clear_website_http_memory_cache_entries();
 FETCH_API size_t http_memory_cache_partition_count_for_testing();
 bool http_memory_cache_can_hold_body_in_memory(size_t);
 void evict_http_memory_cache_entries_over_limits();

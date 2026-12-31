@@ -17,11 +17,9 @@ ladybird_test_suite(LibWeb)
 set(TEST_SOURCES
     TestAgentThreads.cpp
     TestBlobBytes.cpp
-    TestCSSDecodeBytes.cpp
     TestCSSIDSpeed.cpp
     TestCSSPropertyList.cpp
     TestEventLoop.cpp
-    TestFaviconDecoding.cpp
     TestFetchAlgorithms.cpp
     TestFetchBodyStream.cpp
     TestFetchController.cpp
@@ -39,9 +37,7 @@ set(TEST_SOURCES
     TestNumbers.cpp
     TestSecureContexts.cpp
     TestSessionHistoryEntry.cpp
-    TestSharedCompiledStyleSheet.cpp
     TestSimpleRealm.cpp
-    TestStyleEngineBridge.cpp
     TestWindowProxyWorld.cpp
     TestWrapperWorld.cpp
 )
@@ -49,7 +45,6 @@ set(TEST_SOURCES
 if (NOT WIN32)
     list(APPEND TEST_SOURCES
         # These call Rust FFI symbols directly, which the lagom-web DLL does not export.
-        TestCSSSyntaxParser.cpp
         TestCSSPixelsParity.cpp
         TestStructuredSerializeCorpus.cpp
         TestStructuredSerializeDurability.cpp

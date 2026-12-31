@@ -68,7 +68,7 @@ pub(crate) struct TreeBuilderState {
     reached_unstyled_element: bool,
     /// What the build found out that the document has to be told, in the order it found it out.
     /// Delivered when the walk ends: nothing inside the build reads any of it back.
-    reports: Vec<crate::layout::commit::FfiCommitMessage>,
+    reports: Vec<crate::layout::commit::CommitMessage>,
     /// Every style record a box is built from, held until the build ends, so that a restyle later
     /// in the same build cannot take it away from a box that names it. Letting go of one the build
     /// has stopped looking at buys nothing before it ends.
@@ -451,9 +451,9 @@ pub(crate) struct TreeBuildJob {
 pub(crate) struct TreeBuildAnswer {
     pub(crate) outcome: FfiLayoutTreeBuildOutcome,
     /// What the build found out that the document has to be told, in the order it found it out.
-    pub(crate) reports: Vec<crate::layout::commit::FfiCommitMessage>,
+    pub(crate) reports: Vec<crate::layout::commit::CommitMessage>,
     /// The scroll containers the build gave a style.
-    pub(crate) built_scroll_containers: Vec<super::formatting_context::FfiBuiltScrollContainer>,
+    pub(crate) built_scroll_containers: Vec<super::formatting_context::BuiltScrollContainer>,
     /// Whether the build built the whole tree again, rather than only the subtrees it was asked to.
     pub(crate) rebuilt_whole_tree: bool,
 }
@@ -463,14 +463,14 @@ impl TreeBuildAnswer {
     pub(crate) fn shows_list_item_counter_value(&self) -> bool {
         self.reports
             .iter()
-            .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCounterValueRendered)
+            .any(|report| report.kind == crate::layout::commit::CommitMessageKind::ListItemCounterValueRendered)
     }
 
     /// Whether the build left the `list-item` counter values of some kept boxes as they were, which a change moved.
     pub(crate) fn leaves_list_item_counters_stale(&self) -> bool {
         self.reports
             .iter()
-            .any(|report| report.kind == crate::layout::commit::FfiCommitMessageKind::ListItemCountersLeftStale)
+            .any(|report| report.kind == crate::layout::commit::CommitMessageKind::ListItemCountersLeftStale)
     }
 }
 
@@ -1207,23 +1207,58 @@ pub(crate) fn node_kind_is_node_with_style(kind: NodeKind) -> bool {
     !node_facts::kind_is_text(kind) && !matches!(kind, NodeKind::Unset | NodeKind::Node)
 }
 
-/// Whether a box of `kind`, built for an element whose style was `built_for`, can show the style `style` as it is. A box
-/// whose kind its display decided can't show a display that asks for another kind of box: the layout tree update that
-/// the display change marks replaces it, and until then it keeps the style it was built for.
+/// What the style that layout derived for a box, if any, was derived for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+#[expect(dead_code, reason = "C++ constructs the variants")]
+pub enum DerivedBoxStyle {
+    None,
+    OfElement,
+    OfReplacedElement,
+    OfPseudoElement,
+}
+
+/// Whether a box of `kind` that shows the style `shown` can show the style `style`, which its element or pseudo-element
+/// published. A box can't show a display that generates no box. And a box whose kind its display decided can't show a
+/// display that asks for another kind of box. The layout tree update that the display change marks replaces or removes
+/// such a box, and until then it keeps the style it was built for.
 #[unsafe(no_mangle)]
 pub extern "C" fn layout_box_can_show_style(
     kind: NodeKind,
-    built_for: Option<&StyleRecordGroups>,
+    derived_style: DerivedBoxStyle,
+    shown: Option<&StyleRecordGroups>,
     style: Option<&StyleRecordGroups>,
 ) -> bool {
-    let (Some(built_for), Some(style)) = (built_for, style) else {
+    let (Some(shown), Some(style)) = (shown, style) else {
         return true;
     };
-    let (built_for, style) = (
-        ComputedValuesView::of_record_groups(built_for).display(),
-        ComputedValuesView::of_record_groups(style).display(),
-    );
-    node_kind_for_display(built_for) != Some(kind) || node_kind_for_display(style) == Some(kind)
+    let shown = ComputedValuesView::of_record_groups(shown).display();
+    let mut display = ComputedValuesView::of_record_groups(style).display();
+    let generates_box = match kind {
+        NodeKind::SVGMarkerBox => true,
+        _ if display.is_contents() => shown.is_contents() || derived_style == DerivedBoxStyle::OfPseudoElement,
+        _ => !display.is_none(),
+    };
+    if !generates_box {
+        return false;
+    }
+    // A derived style has the display the box uses, so compare it with the one the box would use for `style`. The same
+    // computed display then never asks for another kind of box.
+    if derived_style != DerivedBoxStyle::None {
+        let flags = match derived_style {
+            DerivedBoxStyle::OfReplacedElement => NodeFlag::IsReplacedElement as u32,
+            _ => 0,
+        };
+        display = match kind {
+            NodeKind::LegendBox => display.blockified(),
+            _ => used_display_of_box(kind, flags, display),
+        };
+    }
+    let kind_for = match kind {
+        NodeKind::LegendBox => node_kind_for_legend,
+        _ => node_kind_for_display,
+    };
+    kind_for(shown) != Some(kind) || kind_for(display) == Some(kind)
 }
 
 fn node_is_inline_outside(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
@@ -1921,6 +1956,13 @@ enum FirstLetterSearch {
     Found(FirstLetterTarget),
 }
 
+fn first_letter_search_skips(host: &TreeBuilderHost<'_>, node: LayoutNode) -> bool {
+    let data = host.data(node);
+    is_marker_content(data)
+        || (node_facts::kind_is_box(data.kind.get()) && node_is_out_of_flow(host, node))
+        || node_facts::kind_is_svg_resource_box(data.kind.get())
+}
+
 // https://drafts.csswg.org/css-pseudo-4/#first-letter-application
 fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode) -> FirstLetterSearch {
     if !node_facts::has_flag(host.data(block), NodeFlag::Anonymous)
@@ -1938,13 +1980,10 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
                 is_root = false;
                 return TraversalDecision::Continue;
             }
-            let data = host.data(node);
-            if is_marker_content(data)
-                || node_is_out_of_flow(host, node)
-                || node_facts::kind_is_svg_resource_box(data.kind.get())
-            {
+            if first_letter_search_skips(host, node) {
                 return TraversalDecision::SkipChildrenAndContinue;
             }
+            let data = host.data(node);
             if node_facts::kind_is_text(data.kind.get()) {
                 let target = find_first_letter_in_layout_text(host, node);
                 if target.blocked_by_preserved_line_break {
@@ -1973,15 +2012,12 @@ fn find_first_letter_in_block(host: &mut TreeBuilderHost<'_>, block: LayoutNode)
     // so walk into each in-flow block child in document order until one yields a letter.
     let mut child = host.first_child(block);
     while !child.is_invalid() {
-        let data = host.data(child);
-        let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
-        if is_marker_content(data)
-            || node_is_out_of_flow(host, child)
-            || node_facts::kind_is_svg_resource_box(data.kind.get())
-        {
+        if first_letter_search_skips(host, child) {
             child = host.next_sibling(child);
             continue;
         }
+        let data = host.data(child);
+        let is_anonymous = node_facts::has_flag(data, NodeFlag::Anonymous);
         if !node_facts::kind_is_block_container(data.kind.get()) {
             break;
         }

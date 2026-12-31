@@ -7,7 +7,6 @@
 //! CSSStyleProperties, https://drafts.csswg.org/cssom/#cssstyleproperties
 
 use core::cell::Cell;
-use core::ffi::c_void;
 use std::rc::Rc;
 
 use ak::{Utf16FlyString, Utf16String};
@@ -16,15 +15,18 @@ use libjs_rust::api::{
     PropertyKey, Realm, ThrowCompletionOr, Trace, Value, Vm,
 };
 use libweb_rust::computed_style_read::ComputedStyleDeclarations;
-use libweb_rust::{NativeDeclarationBlock, css_property_names};
+use libweb_rust::dom::bindings::InterfaceObjectRef;
+use libweb_rust::dom::node::NodeCell;
+use libweb_rust::web_animations::CommittedStyles;
+use libweb_rust::{NativeDeclarationBlock, SharedDeclarationBlock, css_property_names};
 
 use super::css_rule::AnyCSSRule;
 use super::css_style_declaration::{
     CSSPropertyID, CSSStyleDeclaration, DeclarationsOwner, DeclaredDeclarations, impl_declaration_wrappable,
 };
 use crate::bindings::WebIdlResult;
-use crate::bindings::cpp_cell::{CppCell, LentCppCell, cpp_class};
-use crate::bindings::interface::{InterfaceCell, Ref, allocate, cell_into_abi, inherits};
+use crate::bindings::cpp_cell::CppCell;
+use crate::bindings::interface::{Ref, allocate, inherits, interface_cell, interface_object_ref};
 use crate::bindings::world::BrandedCallContext;
 use crate::html::environments::agent_data;
 
@@ -245,70 +247,50 @@ impl CSSStyleProperties {
 }
 
 /// The CSSStyleProperties of the inline style of the element, which takes over the block.
-///
-/// # Safety
-///
-/// `block` must be a block that the caller owns.
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn web_css_style_properties_create(
-    element: &LentCppCell<cpp_class::Element>,
-    block: *mut NativeDeclarationBlock,
-) -> *mut c_void {
-    // SAFETY: Guaranteed by the caller.
-    let block = unsafe { *Box::from_raw(block) };
+pub(crate) fn create_css_style_properties(element: &NodeCell, block: NativeDeclarationBlock) -> InterfaceObjectRef {
     // https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
     // The style attribute must return a CSS declaration block object whose readonly flag is unset, whose parent CSS
     // rule is null, and whose owner node is the context object.
-    let owner = DeclarationsOwner::Element(CppCell::from_lent(element));
-    cell_into_abi(allocate(element.vm(), |_| CSSStyleProperties {
+    let owner = DeclarationsOwner::Element(CppCell::of_node(element));
+    interface_object_ref(allocate(Vm::of_this_thread(), |_| CSSStyleProperties {
         declaration: CSSStyleDeclaration::Declared(DeclaredDeclarations::new(owner, block)),
     }))
 }
 
-/// The declarations, which live as long as the object.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_properties_declarations(properties: &InterfaceCell) -> *const NativeDeclarationBlock {
-    properties.object::<CSSStyleProperties>().declared().block()
+pub(crate) fn css_style_properties_declarations(properties: InterfaceObjectRef) -> SharedDeclarationBlock {
+    let properties = interface_cell(&properties).implementation::<CSSStyleProperties>();
+    properties.declared().block().data()
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_properties_is_updating(properties: &InterfaceCell) -> bool {
-    properties.object::<CSSStyleProperties>().declared().is_updating()
-}
-
-/// Sets the property to the text, or removes it if the text is empty.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_properties_set_property(properties: &InterfaceCell, property_id: u16, value: usize) {
-    // SAFETY: LibWeb hands over the string.
-    let value = unsafe { Utf16String::from_raw_owned(value) };
-    let properties = properties.object::<CSSStyleProperties>();
-    let declared = properties.declared();
-    declared.set_supported_property(property_id, &Utf16String::default(), &value, &Utf16String::default());
-}
-
-/// Sets the properties that the block declares.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_properties_set_properties(properties: &InterfaceCell, block: &NativeDeclarationBlock) {
-    let properties = properties.object::<CSSStyleProperties>();
-    let declared = properties.declared();
-    declared.change_declarations(|declarations| declarations.cssom_set_all(block));
-}
-
-/// Takes the declarations of the block as they are, without updating the style attribute.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_properties_set_declarations(
-    properties: &InterfaceCell,
-    block: &NativeDeclarationBlock,
+pub(crate) fn with_css_style_properties_block(
+    properties: InterfaceObjectRef,
+    callback: &mut dyn FnMut(&NativeDeclarationBlock),
 ) {
-    let properties = properties.object::<CSSStyleProperties>();
-    properties.declared().block().cssom_replace(block);
+    let properties = interface_cell(&properties).implementation::<CSSStyleProperties>();
+    callback(properties.declared().block());
 }
 
-/// Takes the declarations that the text parses as, without updating the style attribute.
-#[unsafe(no_mangle)]
-pub extern "C" fn web_css_style_properties_set_declarations_from_text(properties: &InterfaceCell, text: usize) {
-    // SAFETY: LibWeb hands over the string.
-    let text = unsafe { Utf16String::from_raw_owned(text) };
-    let properties = properties.object::<CSSStyleProperties>();
-    properties.declared().set_declarations_from_text(&text);
+pub(crate) fn css_style_properties_is_updating(properties: InterfaceObjectRef) -> bool {
+    let properties = interface_cell(&properties).implementation::<CSSStyleProperties>();
+    properties.declared().is_updating()
+}
+
+pub(crate) fn set_css_style_property(properties: InterfaceObjectRef, property: u16, value: &Utf16String) {
+    let properties = interface_cell(&properties).implementation::<CSSStyleProperties>();
+    let default = Utf16String::default();
+    properties
+        .declared()
+        .set_supported_property(property, &default, value, &default);
+}
+
+/// Sets the declarations an animation commits in the inline style of its target.
+pub(crate) fn commit_styles(styles: CommittedStyles) {
+    let properties = interface_cell(&styles.inline_style).implementation::<CSSStyleProperties>();
+    properties.declared().change_declarations(|block| {
+        let mut updated = false;
+        for (property, name, value) in styles.declarations {
+            updated |= block.cssom_set(property, &name, value, false);
+        }
+        updated
+    });
 }

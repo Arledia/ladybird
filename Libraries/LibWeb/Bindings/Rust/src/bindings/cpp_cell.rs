@@ -9,6 +9,7 @@ use core::ptr::NonNull;
 
 use libgc_api::visitor::EdgeStores;
 use libjs_rust::api::{ForeignCellSlot, Gc, GcWeak, Trace, Visitor, Vm};
+use libweb_rust::dom::node::NodeCell;
 
 /// A cell of LibWeb's C++ code, which this keeps alive. It never holds another one, so that a list of them outside the
 /// heap needs no records of its own, see Trace::edge_stores().
@@ -67,8 +68,6 @@ pub(crate) mod cpp_class {
     pub(crate) enum FailureSteps {}
     /// A Fetch::Infrastructure::FetchController.
     pub(crate) enum FetchController {}
-    /// A WebIDL::NativeCallbackSteps, a GC::Function<void(DOM::Event*)>.
-    pub(crate) enum NativeCallbackSteps {}
     /// An HTML::NavigationParams.
     pub(crate) enum NavigationParams {}
     /// A Page.
@@ -85,10 +84,6 @@ pub(crate) mod cpp_class {
     pub(crate) enum ResponseView {}
     /// A GC::Function<void()> that streams run.
     pub(crate) enum Steps {}
-    /// A CSS::StyleSheetImportCell.
-    pub(crate) enum StyleSheetImportCell {}
-    /// A CSS::StyleSheetStateCell.
-    pub(crate) enum StyleSheetStateCell {}
     /// An HTML::TextTrack.
     pub(crate) enum TextTrack {}
     /// An HTML::Window.
@@ -132,6 +127,11 @@ impl CppCell {
     pub(crate) fn from_lent<Class>(cell: &LentCppCell<Class>) -> Self {
         // SAFETY: A LentCppCell is a live cell.
         unsafe { Self::from_raw(NonNull::from(cell).as_ptr().cast()) }
+    }
+
+    pub(crate) fn of_node(node: &NodeCell) -> Self {
+        // SAFETY: A reference to a node's cell is that of a live cell.
+        unsafe { Self::from_raw(core::ptr::from_ref(node).cast_mut().cast()) }
     }
 
     /// # Safety

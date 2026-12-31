@@ -35,9 +35,6 @@
 #include <LibURL/Origin.h>
 #include <LibURL/URL.h>
 #include <LibUnicode/Forward.h>
-#include <LibWeb/CSS/RustInlineStyleBlocks.h>
-#include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleUpdateInputs.h>
 #include <LibWeb/DOM/ParentNode.h>
 #include <LibWeb/DOM/Range.h>
 #include <LibWeb/Export.h>
@@ -48,13 +45,10 @@
 #include <LibWeb/HTML/Parser/HTMLParser.h>
 #include <LibWeb/HTML/Scripting/ScriptRegistry.h>
 #include <LibWeb/HTML/SessionHistoryEntry.h>
-#include <LibWeb/HTML/SharedResourceRequest.h>
 #include <LibWeb/InvalidateDisplayList.h>
 #include <LibWeb/Layout/LayoutRustFFI.h>
 #include <LibWeb/Painting/DisplayListRecording.h>
-#include <LibWeb/Painting/FlexboxInspectorOverlay.h>
 #include <LibWeb/Painting/Forward.h>
-#include <LibWeb/Painting/GridInspectorOverlay.h>
 #include <LibWeb/Painting/ScrollSnap.h>
 #include <LibWeb/ValueParserRustFFI.h>
 #include <LibWeb/WebIDL/ExceptionOr.h>
@@ -64,7 +58,6 @@
 #include <LibWebCommon/DOM/AncestorOrigins.h>
 #include <LibWebCommon/HTML/CrossOrigin/OpenerPolicy.h>
 #include <LibWebCommon/HTML/CrossProcessId.h>
-#include <LibWebCommon/HTML/FaviconChangeCause.h>
 #include <LibWebCommon/HTML/FocusTrigger.h>
 #include <LibWebCommon/HTML/RegistrableDomainSuffix.h>
 #include <LibWebCommon/HTML/SandboxingFlagSet.h>
@@ -81,7 +74,6 @@ struct RenderingStats;
 namespace Web::Animations::RustFFI {
 
 struct DocumentAnimations;
-struct FfiPendingAnimationEvent;
 
 }
 
@@ -109,14 +101,6 @@ enum class TemporaryDocumentForFragmentParsing : u8 {
     Yes,
 };
 
-struct CompositorAnimationUpdatePass;
-
-enum class QuirksMode {
-    No,
-    Limited,
-    Yes
-};
-
 using KnownLayoutStaleness = RustFFI::KnownLayoutStaleness;
 
 // The parts of the document's environment a style change moves, as the style engine's StyleEnvironment bits. Each
@@ -127,12 +111,6 @@ enum class StyleEnvironmentChange : u8 {
     DevicePixelRatio = 1 << 1,
     // The media features a value's if() or custom function may test.
     MediaFeatures = 1 << 2,
-    // The axes of the viewport, which viewport-relative lengths resolve against.
-    ViewportWidth = 1 << 3,
-    ViewportHeight = 1 << 4,
-    // What every element may compute from: the quirks mode, which only the parser and document.open() move, before
-    // the document holds an element.
-    Everything = 1 << 7,
 };
 AK_ENUM_BITWISE_OPERATORS(StyleEnvironmentChange);
 
@@ -189,38 +167,22 @@ public:
         return document;
     }
     [[nodiscard]] static GC::Ref<Document> create_for_fragment_parsing(Page&, GC::Ref<EventTarget> relevant_global_event_target);
-    // NB: The animations of the document die when it is swept, not when it is finalized, so that the finalizer of
-    //     another dead cell can still reach them.
+
+    // NB: libweb_rust releases what the core holds, which is in a union.
     GC_ALLOW_CELL_DESTRUCTOR virtual ~Document() override;
 
-    // Whether something but the document's mutation observers hears of every mutation in it: an assistive technology,
-    // the document's translator or DevTools. libweb_rust reads it as well.
-    bool has_mutation_listener() const { return m_document_core.flags & RustFFI::DOCUMENT_HAS_MUTATION_LISTENER; }
     void update_has_mutation_listener();
 
     // Everything a style input record cannot name by an identity of its own: the viewport moving,
     // a counter style arriving, or another untracked environment input changing. A record taken under one version
     // answers for nothing once it moves.
     u64 style_environment_version() const { return m_document_core.style_environment_version; }
-    void bump_style_environment_version();
 
     void populate_with_html_head_and_body();
 
-    GC::Ptr<Selection::Selection> get_selection() const;
-    // NB: The selection associated with the document, whatever its browsing context.
-    GC::Ptr<Selection::Selection> selection_object() const { return m_document_core.selection; }
     void request_frame_for_pending_repaint();
 
-    // NB: libweb_rust finds what the highlights affect the style of, see Rust/src/dom/highlight_styles.rs.
-    [[nodiscard]] bool needs_highlight_style_update() const { return highlight_styles_may_need_update() && RustFFI::rust_dom_needs_highlight_style_update(this); }
-    void update_highlight_style_observability()
-    {
-        if (highlight_styles_may_need_update())
-            RustFFI::rust_dom_update_highlight_styles(this);
-    }
-
     bool has_spelling_markers() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_SPELLING_MARKERS; }
-    bool editing_follows_caret() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_EDITING_FOLLOWS_CARET; }
 
     // The cookie-string for the document's URL for a "non-HTTP" API.
     Utf16String cookie_string();
@@ -269,20 +231,16 @@ public:
     Optional<Utf16String> get_style_sheet_source(CSS::StyleSheetIdentifier const&) const;
 
     // NB: The Rust bindings move it, see Bindings/Rust/src/ui_events/boundary_events.rs.
-    void set_hovered_node(Node* node) { m_hovered_node = node; }
-    Node* hovered_node() { return m_hovered_node.ptr(); }
-    Node const* hovered_node() const { return m_hovered_node.ptr(); }
+    GC::Ptr<Node> hovered_node() const { return m_document_core.hovered_node; }
 
     void set_inspected_node(GC::Ptr<Node>);
     GC::Ptr<Node const> inspected_node() const { return m_inspected_node; }
 
-    void set_highlighted_node(GC::Ptr<Node>, Optional<CSS::PseudoElement>);
-    Layout::Node* highlighted_layout_node(Layout::BegunRead const& read);
-    Layout::Node const* highlighted_layout_node(Layout::BegunRead const& read) const { return const_cast<Document*>(this)->highlighted_layout_node(read); }
-    void set_flexbox_highlighted_node(GC::Ptr<Node>, Painting::FlexboxInspectorOverlayOptions);
-    void clear_flexbox_highlighted_node(GC::Ptr<Node>);
-    void set_grid_highlighted_node(GC::Ptr<Node>, Painting::GridInspectorOverlayOptions);
-    void clear_grid_highlighted_node(GC::Ptr<Node>);
+    static void highlight_node(Node&, Optional<CSS::PseudoElement>);
+    static void put_grid_overlay(Node& grid, RustFFI::GridOverlayOptions const&);
+    static void put_flexbox_overlay(Node& flexbox, Color);
+    // Removes the overlays from the node with the given ID, or all of them if it is 0.
+    void remove_inspector_overlays(RustFFI::InspectorOverlayKind, UniqueNodeID = 0);
 
     Element* document_element();
     Element const* document_element() const;
@@ -322,40 +280,16 @@ public:
 
     void set_browsing_context(GC::Ptr<HTML::BrowsingContext>);
 
-    bool style_engine_tracks_tree() const { return m_document_core.style_engine_host; }
-    void ensure_style_engine_tracks_tree();
-
-    // The document's identity in the style mirror, which only names it as the root of the DOM child sequence.
-    void set_style_node_id(CSS::StyleNodeID);
-
     Page& page();
     Page const& page() const;
     GC::Ref<EventTarget> relevant_global_event_target() const { return m_relevant_global_event_target; }
 
-    Color background_color(Layout::BegunRead const& read) const;
-    bool body_background_propagates_to_canvas(Layout::BegunRead const& read) const;
     Color canvas_background_color(Layout::BegunRead const& read) const;
     CSS::PreferredColorScheme canvas_color_scheme(Layout::BegunRead const& read) const;
-
-    Optional<Color> normal_link_color() const;
-    void set_normal_link_color(Optional<Color>);
-
-    Optional<Color> active_link_color() const;
-    void set_active_link_color(Optional<Color>);
-
-    Optional<Color> visited_link_color() const;
-    void set_visited_link_color(Optional<Color>);
+    void forget_page_darkness() { m_document_core.page_darkness = RustFFI::PageDarkness::Unknown; }
 
     bool has_supported_color_schemes() const;
     bool supports_color_scheme(Utf16FlyString const&) const;
-    // 'only' is a modifier on the scheme list rather than a member of it, so it travels alongside; both setters
-    // take it so the two can't drift apart.
-    bool supported_color_schemes_are_only() const;
-    void set_supported_color_schemes(Optional<Vector<Utf16FlyString>> const&, bool only = false);
-    void obtain_supported_color_schemes();
-
-    void obtain_theme_color(Layout::BegunRead const& read);
-    Color theme_color(Layout::BegunRead const& read);
 
     void update_style();
     // update_style(), or a read of style or layout, joins the style update that flew beside the event loop first,
@@ -363,11 +297,11 @@ public:
     // transaction's. Where none flew, that is one test.
     void drain_flown_style_update(Layout::BegunRead const& read)
     {
-        if (m_flown_style_update_inputs.has_value()) [[unlikely]]
-            drain_style_update_that_flew(read);
+        if (has_flown_style_update()) [[unlikely]]
+            CSS::StyleEngineFFI::rust_css_drain_flown_style_update(this, &read);
     }
     // Whether a style update flew whose reactions have not been drained yet.
-    bool has_flown_style_update() const { return m_flown_style_update_inputs.has_value(); }
+    bool has_flown_style_update() const { return m_document_core.style_update_flags & RustFFI::DOCUMENT_STYLE_UPDATE_HAS_FLOWN; }
     // Records what update_style() records before it runs the document's style update, and lets the update fly
     // beside the event loop where `blocker` is none. The next update_style() takes its reactions in. Answers whether
     // the update flies.
@@ -405,7 +339,6 @@ public:
     // Takes in the layout round that flew, as the frame it flew in left the document, and answers how that left the
     // document: no other round runs, so what was written since the round flew is the next layout update's.
     FlownLayout take_flown_layout_in(StyleLeftNothingToLayOut = StyleLeftNothingToLayOut::No);
-    void note_style_read_between_rendering_updates();
     // While one lives, the writes the host queued before it wait behind those made meanwhile.
     class [[nodiscard]] WritesSetAside {
         AK_MAKE_NONCOPYABLE(WritesSetAside);
@@ -432,34 +365,9 @@ public:
         GC::Ref<Document> m_document;
         WritesSetAside m_writes_set_aside;
     };
-    void note_throttled_animation_style_update() { m_has_throttled_animation_style_update = true; }
-    void note_animations_that_can_skip_per_frame_style_updates();
-    void flush_throttled_animation_style_update();
-    void flush_throttled_animation_style_update_for_node(Node const&);
-    void schedule_compositor_animation_wakeup(double delay_ms);
-    void stop_compositor_animation_timers();
-    void arm_compositor_animation_timers_for_testing();
-    void fire_compositor_animation_wakeup_for_testing(double frame_time_ms);
-    void force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing();
-    void request_reentrant_animation_style_flush_for_testing(Node const&);
-    bool run_empty_animation_style_update_for_testing();
-    bool compositor_animation_wakeup_timer_is_active() const;
-    bool compositor_animation_observation_timer_is_active() const;
-    void throttled_animation_visibility_changed();
-    // Restyle the elements whose style read an axis of the viewport that moved from previous_viewport_size.
-    void invalidate_style_for_viewport_change(CSSPixelSize previous_viewport_size);
     // Restyle the elements whose style computed from what `changes` names of the document's environment.
     void record_style_environment_change(StyleEnvironmentChange changes);
-    // Whether an element's style or a media rule reads the size of the viewport.
-    bool style_follows_viewport(Layout::BegunRead const&);
-    void add_element_with_viewport_dependent_style(Element& element) { m_elements_with_viewport_dependent_style.set(element); }
-    bool suppresses_attribute_style_invalidation() const { return m_suppresses_attribute_style_invalidation; }
-    void set_suppresses_attribute_style_invalidation(bool suppresses) { m_suppresses_attribute_style_invalidation = suppresses; }
-    enum class StyleUpdateMode : u8 {
-        Normal,
-        OnlyIfNeeded,
-        StopAtDisplayNone,
-    };
+    using StyleUpdateMode = CSS::StyleEngineFFI::FfiStyleUpdateMode;
     bool update_style_for_element(AbstractElement const&);
     bool update_style_for_element(AbstractElement const&, StyleUpdateMode);
     void update_layout(UpdateLayoutReason);
@@ -475,22 +383,13 @@ public:
     // Answers what the step answers, or false where it answers nothing.
     bool take_layout_step(RustFFI::DocumentLayoutStep);
     void clear_devtools_layout_inspection_data();
-    void sample_animation_effects_needing_style_update();
-    void update_style_computer_viewport_rect();
-    bool needs_animated_style_update() const { return m_needs_animated_style_update; }
-    void clear_needs_animated_style_update();
+    bool needs_animated_style_update() const;
     void set_cursor_may_be_stale() { m_cursor_may_be_stale = true; }
     [[nodiscard]] bool take_cursor_may_be_stale() { return exchange(m_cursor_may_be_stale, false); }
     [[nodiscard]] bool is_running_update_layout() const;
 
-    // The selection changed, or lost its range, so the selection states of the boxes it paints through are stale. They
-    // are found again before the next recording: the selection may change beside a frame in flight, which holds the
-    // boxes.
-    void note_selection_changed();
     // Writes the selection and find-in-page match states left stale to the paint state.
     void update_highlight_states_if_needed(Layout::BegunRead const&);
-    // What layout has told this document and the document has not acted on yet.
-    [[nodiscard]] CommitMessages& commit_messages() { return *m_commit_messages; }
 
     void invalidate_layout_tree(InvalidateLayoutTreeReason);
 
@@ -506,7 +405,7 @@ public:
     Layout::NodeWithStyle* unsafe_layout_node(Layout::BegunRead const& read);
     bool has_committed_viewport_box() const;
 
-    bool has_paint_state() const { return m_has_paint_state; }
+    bool has_paint_state() const { return m_document_core.has_paint_state; }
     // Whether the last layout committed a box whose `content-visibility` is `auto`.
     bool has_boxes_with_auto_content_visibility() const;
 
@@ -520,15 +419,8 @@ public:
     HTML::ScriptRegistry& script_registry() { return m_script_registry; }
     HTML::ScriptRegistry const& script_registry() const { return m_script_registry; }
 
-    QuirksMode mode() const { return m_quirks_mode; }
-    bool in_quirks_mode() const { return m_quirks_mode == QuirksMode::Yes; }
-
-    CSS::RustInlineStyleBlocks& inline_style_blocks() { return m_inline_style_blocks; }
-
-    void* shared_element_data_cache();
-
-    bool in_limited_quirks_mode() const { return m_quirks_mode == QuirksMode::Limited; }
-    void set_quirks_mode(QuirksMode);
+    bool in_quirks_mode() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_IN_QUIRKS_MODE; }
+    bool in_limited_quirks_mode() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::InLimitedQuirksMode); }
 
     // The used `color-scheme` of the element referencing this document, when it is an SVG being
     // used as an image. `prefers-color-scheme` inside such a document answers with it rather than
@@ -541,17 +433,6 @@ public:
     // document's visual contexts. Such an image is drawn from a raster of the document instead of from its records.
     bool decoded_svg_holds_foreign_content() const { return m_decoded_svg_holds_foreign_content; }
     void set_decoded_svg_holds_foreign_content(bool holds_foreign_content) { m_decoded_svg_holds_foreign_content = holds_foreign_content; }
-
-    CSS::NamespaceStyleSheets namespace_style_sheets() const { return m_namespace_style_sheets; }
-    void require_namespace_style_sheet(CSS::NamespaceStyleSheets);
-
-    // Whether a form or fieldset element has ever connected. It is not cleared, so a document that never
-    // held one can skip the removal-time bookkeeping that only such an element makes necessary.
-    // NB: The flag is in the document's core, where libweb_rust reads it.
-    bool has_form_or_fieldset_element() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT; }
-
-    bool parser_cannot_change_the_mode() const { return m_parser_cannot_change_the_mode; }
-    void set_parser_cannot_change_the_mode(bool parser_cannot_change_the_mode) { m_parser_cannot_change_the_mode = parser_cannot_change_the_mode; }
 
     // https://dom.spec.whatwg.org/#concept-document-type
     Type document_type() const { return (m_document_core.flags & RustFFI::DOCUMENT_IS_HTML_DOCUMENT) ? Type::HTML : Type::XML; }
@@ -566,23 +447,11 @@ public:
     // https://dom.spec.whatwg.org/#html-document
     bool is_html_document() const { return document_type() == Type::HTML; }
 
-    // https://dom.spec.whatwg.org/#xml-document
-    bool is_xml_document() const { return document_type() == Type::XML; }
-
     // https://html.spec.whatwg.org/multipage/interaction.html#focused-area-of-the-document
     GC::Ptr<Node> focused_area() { return m_document_core.focused_area; }
     GC::Ptr<Node const> focused_area() const { return m_document_core.focused_area; }
-    void set_focused_area(GC::Ptr<Node>);
-    void will_change_focused_area();
-    void did_change_focused_area();
-
-    Element const* active_element() const;
-    void set_active_element(GC::Ptr<Element>);
 
     GC::Ptr<Node const> target_element() const { return m_document_core.target_element; }
-
-    Element const* accessibility_focus_target() const { return m_accessibility_focus_target.ptr(); }
-    void set_accessibility_focus_target(GC::Ptr<Element>);
 
     bool created_for_appropriate_template_contents() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS; }
 
@@ -610,7 +479,6 @@ public:
     void set_content_type(Utf16FlyString content_type) { m_document_core.content_type = move(content_type); }
 
     Optional<Utf16String> const& encoding() const { return m_document_core.encoding; }
-    Utf16String encoding_or_default() const { return m_document_core.encoding.value_or("UTF-8"_utf16); }
     void set_encoding(Optional<Utf16String> encoding) { m_document_core.encoding = move(encoding); }
 
     bool ready_for_post_load_tasks() const { return m_document_core.ready_for_post_load_tasks; }
@@ -620,11 +488,8 @@ public:
     // https://html.spec.whatwg.org/multipage/timers-and-user-prompts.html#print-when-loaded
     void set_print_when_loaded() { set_loading_flag(RustFFI::DocumentLoadingFlag::PrintWhenLoaded, true); }
 
-    void run_the_printing_steps();
-
     void completely_finish_loading();
     bool completely_loaded_deferred() const { return has_lifecycle_flag(RustFFI::DocumentLifecycleFlag::CompletelyLoadedIsDeferred); }
-    void queue_navigation_timing_entry();
 
     // NB: Callers outside LibWeb reach the focusing steps and the unfocusing steps through the document.
     void run_focusing_steps(Node& new_focus_target, HTML::FocusTrigger = HTML::FocusTrigger::Other);
@@ -657,25 +522,17 @@ public:
     // destroyed, or its active document, or a document's navigable or unload counter.
     static void invalidate_full_activity();
 
-    [[nodiscard]] HTML::HTMLParser::AllowDeclarativeShadowRoots allow_declarative_shadow_roots() const;
     void set_allow_declarative_shadow_roots(HTML::HTMLParser::AllowDeclarativeShadowRoots allow_declarative_shadow_roots);
 
     GC::Ref<HTML::History> history();
     GC::Ref<HTML::History> history() const;
 
-    bool anything_is_delaying_the_load_event() const;
-
     // The state of "the end", which Rust/src/html/the_end.rs keeps.
     void schedule_html_parser_end_check();
     bool has_html_parser_end_state() const { return m_document_core.parser_end_state != nullptr; }
 
-    void add_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);
-    void remove_pending_css_import_rule(Badge<CSS::StyleSheetImport>, NonnullRefPtr<CSS::StyleSheetImport>);
-    bool has_pending_style_sheet_requests() const { return m_document_core.number_of_pending_style_sheet_requests > 0 || !m_pending_css_import_rules.is_empty(); }
-    size_t number_of_pending_style_sheets() const { return m_document_core.number_of_pending_style_sheet_requests + m_pending_css_import_rules.size(); }
-
-    bool page_showing() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::PageShowing); }
-    void set_page_showing(bool);
+    bool has_pending_style_sheet_requests() const { return m_document_core.number_of_pending_style_sheet_requests > 0; }
+    size_t number_of_pending_style_sheets() const { return m_document_core.number_of_pending_style_sheet_requests; }
 
     bool hidden() const;
     // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
@@ -687,39 +544,17 @@ public:
     bool has_reported_first_paint() const;
     bool has_reported_first_contentful_paint() const;
 
-    // Whether a media element of this document is producing audible output (see update_audio_play_state() in HTML/HTMLMediaElement.cpp).
-    bool is_playing_audio() const;
-    void media_element_audio_play_state_changed();
-
     // https://html.spec.whatwg.org/multipage/interaction.html#update-the-visibility-state
     void update_the_visibility_state(HTML::VisibilityState);
 
     void run_the_scroll_steps(double frame_timestamp);
 
-    u32 increment_video_frame_request_callback_identifier() { return ++m_video_frame_request_callback_identifier; }
-    void run_the_video_frame_request_callbacks(double now);
-
-    // Has the next rendering update of the document take frame `generation` of the animation of `marquee`.
-    void schedule_marquee_frame(GC::Ref<Element> marquee, u64 generation);
-    void cancel_marquee_frame(Element const& marquee);
-    void run_marquee_frames(double now);
-    void release_video_frames_held_for_callbacks();
-
-    void evaluate_media_queries_and_report_changes();
     bool needs_media_query_list_evaluation() const { return m_document_core.needs_media_query_list_evaluation; }
-    bool needs_media_rule_evaluation() const { return m_needs_media_rule_evaluation; }
-    void evaluate_media_rules_for_style_update() { evaluate_media_rules(); }
     void set_needs_media_query_evaluation()
     {
         m_document_core.needs_media_query_list_evaluation = true;
-        m_needs_media_rule_evaluation = true;
+        m_document_core.style_update_flags |= RustFFI::DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION;
     }
-    void set_needs_media_query_evaluation_for_viewport_change();
-    CSS::Parser::ValueParserFFI::FfiSteadyViewport& steady_viewport_for_media_query_lists() const { return m_steady_viewport_for_media_query_lists; }
-    CSS::Parser::ValueParserFFI::FfiSteadyViewport& steady_viewport_for_media_rules() const { return m_steady_viewport_for_media_rules; }
-    bool has_matching_dark_color_scheme_query() const;
-    void did_match_dark_color_scheme_query();
-    void invalidate_dark_color_scheme_query_cache();
 
     double visual_viewport_scale() const { return m_document_core.visual_viewport.scale; }
     CSSPixelPoint visual_viewport_offset() const { return m_document_core.visual_viewport.offset; }
@@ -737,41 +572,14 @@ public:
     [[nodiscard]] bool is_temporary_document_for_fragment_parsing() const { return m_temporary_document_for_fragment_parsing; }
 
     void register_document_observer(Badge<DocumentObserver>, DocumentObserver&);
-    void unregister_document_observer(Badge<DocumentObserver>, DocumentObserver&);
 
-    bool has_completed_style_update() const { return m_has_completed_style_update; }
-    bool has_dirty_style_attributes() const { return CSS::StyleEngineFFI::style_engine_has_dirty_style_attributes(this); }
-    // Whether a tree scope's counter styles may have moved since a style update last settled every scope's.
-    bool counter_style_scopes_need_update() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE; }
+    bool has_completed_style_update() const { return m_document_core.style_update_flags & RustFFI::DOCUMENT_STYLE_UPDATE_HAS_COMPLETED; }
 
-    // Where a slottable's slot leaves or takes it out of a `display: none` subtree, its animations terminate or resume.
-    // That is decided at the next style update, as an assignment can go through no slot on its way to another.
-    void note_element_assigned_slot_changed(Element&);
-    void forget_assigned_slot_change_note(Element&);
-    bool has_assigned_slot_change_notes() const { return !m_elements_whose_assigned_slot_changed.is_empty(); }
-    // What a style update that flies knows of is settled as it lands. What comes beside it is the next update's.
-    void note_style_update_flew_past_assigned_slot_changes();
-    enum class AssignedSlotChanges : u8 {
-        Recorded,
-        FlewPast,
-    };
-    void settle_elements_whose_assigned_slot_changed(AssignedSlotChanges, Layout::BegunRead const&);
-    void set_has_completed_style_update() { m_has_completed_style_update = true; }
-    void synchronize_dirty_style_attributes();
     void flush_deferred_style_change_event();
     // Whether the style engine may have a deferred style change event to consume, which libweb_rust reads before it
     // asks for the flush as it mutates the tree.
     bool may_have_deferred_style_change_event() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT; }
-    void set_may_have_deferred_style_change_event(bool value)
-    {
-        auto flag = RustFFI::DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
-        m_document_core.style_flags = static_cast<u8>(value ? (m_document_core.style_flags | flag) : (m_document_core.style_flags & ~flag));
-    }
-    // Whether the style engine has noted arrivals it has yet to take in while no children wait in a display:none
-    // subtree, which libweb_rust keeps.
-    bool style_engine_notes_arrivals_without_waiting_children() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN; }
     void set_needs_registered_properties_cache_update() { set_extra_flag(RustFFI::DOCUMENT_EXTRA_NEEDS_REGISTERED_PROPERTIES_CACHE_UPDATE, true); }
-    void set_needs_container_query_evaluation_after_layout(Element const& query_container);
     [[nodiscard]] bool has_size_containers_needing_evaluation_after_layout(Layout::BegunRead const& read) const;
 
     void set_needs_full_layout_tree_update();
@@ -783,15 +591,12 @@ public:
     [[nodiscard]] Layout::NodeArena* layout_node_arena_if_created() { return m_layout_node_arena; }
     [[nodiscard]] Layout::NodeArena const* layout_node_arena_if_created() const { return m_layout_node_arena; }
 
-    GC::Ptr<Node> active_favicon() const { return m_active_favicon; }
-    bool has_active_favicon() const { return !!m_active_favicon; }
-    void update_favicon(HTML::FaviconChangeCause);
-    void set_fallback_svg_favicon(GC::Ptr<HTML::Favicon>);
-
     // https://html.spec.whatwg.org/multipage/dom.html#is-initial-about:blank
     bool is_initial_about_blank() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank); }
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-navigation-id
+    u16 http_status() const { return m_document_core.http_status; }
+
     Optional<Utf16String> const& during_loading_navigation_id_for_webdriver_bidi() const { return m_document_core.navigation_id; }
     void set_during_loading_navigation_id_for_webdriver_bidi(Optional<Utf16String> navigation_id) { m_document_core.navigation_id = move(navigation_id); }
     void set_is_initial_about_blank(bool b) { set_loading_flag(RustFFI::DocumentLoadingFlag::IsInitialAboutBlank, b); }
@@ -803,9 +608,6 @@ public:
 
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-about-base-url
     Optional<URL::URL> about_base_url() const;
-
-    // https://dom.spec.whatwg.org/#document-base-url-override
-    void set_base_url_override(URL::URL const&);
 
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
     // https://html.spec.whatwg.org/multipage/document-lifecycle.html#completely-loaded
@@ -844,28 +646,17 @@ public:
     bool window_is_taken_over_after_unload() const { return m_document_core.window_is_taken_over_after_unload; }
 
     // https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
-    RustFFI::DocumentLoadTimingInfo& load_timing_info() { return m_document_core.load_timing_info; }
     RustFFI::DocumentLoadTimingInfo const& load_timing_info() const { return m_document_core.load_timing_info; }
 
     // Whether the user changed the value of a text control or the content of an editing host in this document, which
     // they would lose if the document were unloaded without asking them.
     bool had_user_edits() const { return m_document_core.extra_flags & RustFFI::DOCUMENT_EXTRA_HAD_USER_EDITS; }
-    bool is_inside_script_edit_on_its_own() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN; }
-    void set_inside_script_edit_on_its_own(bool value)
-    {
-        if (value)
-            m_document_core.editing_flags |= RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
-        else
-            m_document_core.editing_flags &= ~RustFFI::DOCUMENT_EDITING_INSIDE_SCRIPT_EDIT_ON_ITS_OWN;
-    }
-    void did_make_user_edit();
 
     bool is_allowed_to_use_feature(PolicyControlledFeature) const;
 
     void did_stop_being_active_document_in_navigable();
 
     Utf16String dump_accessibility_tree_as_json();
-    bool accessibility_tree_includes_element(Element&);
     Vector<WebView::AccessibilityNodeData> build_accessibility_node_data();
 
     // A change to the accessibility tree of a document since it was last asked for one.
@@ -891,9 +682,6 @@ public:
     bool cancel_navigation_fetch();
     bool cancel_other_fetches();
 
-    // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
-    DOM::RustFFI::AvailableImages const& list_of_available_images() const { return *m_list_of_available_images; }
-
     bool has_intersection_observation_targets() const;
     // Whether a target or a root of an intersection observation of the document is in the subtree of `node`.
     bool observes_intersections_within(Node const& node) const;
@@ -904,92 +692,27 @@ public:
 
     void run_the_update_intersection_observations_steps(HighResolutionTime::DOMHighResTimeStamp time, u64 rendering_update_serial);
 
-    void start_intersection_observing_a_lazy_loading_element(Element&);
-    void stop_intersection_observing_a_lazy_loading_element(Element&);
-
-    void start_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
-    void stop_observing_video_viewport_intersection(HTML::HTMLVideoElement&);
-    // Whether the last update of intersection observations found the video near enough to the viewport to be shown, or
-    // nothing if no update has observed it yet.
-    Optional<bool> video_intersects_viewport(HTML::HTMLVideoElement const&) const;
-
     // https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
     u32 unload_counter() const { return m_document_core.unload_counter; }
 
     void update_for_history_step_application(HTML::SessionHistoryEntry&, bool do_not_reactivate, size_t script_history_length, size_t script_history_index, Optional<HTML::NavigationType> navigation_type, Optional<Vector<NonnullRefPtr<HTML::SessionHistoryEntry>>> const& entries_for_navigation_api = {}, RefPtr<HTML::SessionHistoryEntry> previous_entry_for_activation = {}, bool previous_entry_for_activation_document_is_initial_about_blank = false, Optional<URL::Origin> const& initiator_origin = {}, Optional<HTML::UserNavigationInvolvement> user_involvement = {});
 
-    HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>>& shared_resource_requests();
-    HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>> const& shared_resource_requests() const;
-    HashMap<URL::URL, GC::Ref<SVG::SVGResourceDocument>>& svg_resource_documents() { return m_svg_resource_documents; }
-    GC::Ptr<Document> svg_resource_document_owner() const { return m_svg_resource_document_owner; }
-    void set_svg_resource_document_owner(GC::Ref<Document> owner) { m_svg_resource_document_owner = owner; }
-    // The CSS image resources of the document, see Bindings/Rust/src/css/image_resources.rs.
-    GC::ForeignCell& css_image_resources();
-    void remove_unused_css_image_resources();
-    void prune_image_resource_caches();
-
-    // https://www.w3.org/TR/web-animations-1/#dom-document-timeline
-    Animations::TimelineView timeline();
-
     // Moves on whenever the timelines an element declares by name, or the timeline names it scopes, may have changed.
     u64 timeline_declarations_generation() const { return m_timeline_declarations_generation; }
     void did_change_timeline_declarations() { ++m_timeline_declarations_generation; }
-    auto const& last_animation_frame_timestamp() const { return m_last_animation_frame_timestamp; }
 
-    // What the document knows of the animations associated with its elements.
-    Animations::RustFFI::DocumentAnimations& document_animations() const { return *m_animations; }
     bool has_associated_animations() const;
-    // https://www.w3.org/TR/web-animations-1/#pending-animation-event-queue
-    // Appends an event of `animation` to the document's pending animation event queue, which holds what the event is
-    // and creates it only as the document dispatches it.
-    void append_pending_animation_event(Animations::AnimationRef const& animation, Animations::RustFFI::FfiPendingAnimationEvent const&);
-    void update_animations_and_send_events(double timestamp);
-    void prepare_to_observe_css_animation_events();
-    void update_compositor_animations(Layout::BegunRead const& read);
-    void remove_replaced_animations();
-
-    // https://www.w3.org/TR/web-animations-1/#timeline-associated-with-a-document
-    Vector<Animations::TimelineView> associated_animation_timelines() const;
 
     bool ready_to_run_scripts() const { return has_loading_flag(RustFFI::DocumentLoadingFlag::ReadyToRunScripts); }
     void set_deferred_parser_start(GC::Ref<GC::Function<void()>>);
-    bool has_deferred_parser_start() const { return !!m_document_core.deferred_parser_start; }
     // The embedder may hold the parser start of a new document past its activation: scripts may run for it once the
     // embedder releases it.
     void hold_parser_start() { m_document_core.parser_start_hold = RustFFI::ParserStartHold::Requested; }
     void release_held_parser_start();
-    bool navigation_parser_was_aborted() const { return has_open_flag(RustFFI::DOCUMENT_OPEN_NAVIGATION_PARSER_WAS_ABORTED); }
-    void set_navigation_parser_is_pending(bool pending) { set_loading_flag(RustFFI::DocumentLoadingFlag::NavigationParserIsPending, pending); }
 
     RefPtr<HTML::SessionHistoryEntry> latest_entry() const { return m_document_core.latest_entry; }
 
-    bool design_mode_enabled_state() const { return in_editable_subtree(); }
-    WebIDL::ExceptionOr<void> set_design_mode(Utf16View);
-
     GC::Ptr<Element const> scrolling_element() const;
-
-    void set_needs_animated_style_update(Animations::EffectRef const&);
-
-    // What the style updates of the document measured, for the style update capture tools, and how often a style
-    // update stopped at its pass guard.
-    struct StyleUpdateStatistics {
-        // A run consumes one non-empty semantic reaction batch. The element count includes derived
-        // inheritance reactions; the published count names reactions emitted at the transaction
-        // boundary before that propagation.
-        u64 style_engine_reaction_batch_runs { 0 };
-        u64 style_engine_reaction_elements { 0 };
-        u64 style_engine_published_reactions { 0 };
-        u64 style_update_pass_guard_hits { 0 };
-        u64 style_engine_transaction_setups { 0 };
-        u64 style_engine_transaction_setup_microseconds { 0 };
-        // Exclusive intervals within style_update_microseconds. Rust phases subdivide bridge.
-        u64 style_update_submission_microseconds { 0 };
-        u64 style_update_bridge_microseconds { 0 };
-        u64 style_update_apply_microseconds { 0 };
-        u64 style_update_remainder_microseconds { 0 };
-        u64 style_update_microseconds { 0 };
-    };
-    StyleUpdateStatistics& style_update_statistics() const { return m_style_update_statistics; }
 
     enum class AccumulatedVisualContextUpdateScope : u8 {
         Values,
@@ -1007,8 +730,8 @@ public:
     void schedule_scroll_container_resnap() { m_needs_scroll_container_resnap = true; }
     void cancel_scheduled_scroll_container_resnap() { m_needs_scroll_container_resnap = false; }
     [[nodiscard]] bool needs_scroll_container_resnap() const { return m_needs_scroll_container_resnap; }
-    void set_may_have_scroll_snap_areas() { m_may_have_scroll_snap_areas = true; }
-    [[nodiscard]] bool may_have_scroll_snap_areas() const { return m_may_have_scroll_snap_areas; }
+    void set_may_have_scroll_snap_areas() { m_document_core.may_have_scroll_snap_areas = true; }
+    [[nodiscard]] bool may_have_scroll_snap_areas() const { return m_document_core.may_have_scroll_snap_areas; }
 
     // Whether a layout may move a scroll offset: it clamps those of what is scrolled, and snaps scroll containers.
     [[nodiscard]] bool layout_may_move_scroll_offsets() const;
@@ -1020,11 +743,6 @@ public:
     // The page's wheel event listener state generation at the newest change to this document's blocking listeners.
     u64 wheel_event_listener_state_generation() const { return m_wheel_event_listener_state_generation; }
     void set_wheel_event_listener_state_generation(u64 generation) { m_wheel_event_listener_state_generation = generation; }
-
-    // Whether a node in this document has ever published a paint fact. It never goes back to false:
-    // a node that lost its last fact still has to publish that it did.
-    void set_may_have_dom_paint_facts() { m_may_have_dom_paint_facts = true; }
-    [[nodiscard]] bool may_have_dom_paint_facts() const { return m_may_have_dom_paint_facts; }
 
     [[nodiscard]] Vector<Compositing::RustFFI::NodeSlotId> collect_scroll_snap_containers(Layout::BegunRead const& read);
 
@@ -1044,36 +762,18 @@ public:
     bool has_top_layer_elements() const { return m_document_core.style_flags & RustFFI::DOCUMENT_STYLE_HAS_TOP_LAYER_ELEMENTS; }
     // NB: The removal of a node of the document then tells its event handler, see EventHandler::did_remove_nodes_from().
 
-    size_t transition_generation() const { return m_transition_generation; }
-    void begin_style_stabilization_epoch();
-    void record_style_stabilization_pass(Layout::BegunRead const& read);
-    [[nodiscard]] bool is_at_style_stabilization_bound(Layout::BegunRead const& read) const;
-    // Whether the dependents of a size container whose box moved are computed again, as they are for its first few
-    // moves in a style stabilization epoch.
-    [[nodiscard]] bool note_size_container_moved_in_stabilization_epoch(CSS::StyleNodeID);
-    void end_style_stabilization_epoch();
-    void note_style_stabilization_has_style_reactions();
-    void did_enter_style_stabilization_epoch();
-    void did_leave_style_stabilization_epoch();
-
     // Does document represent an embedded svg img
     [[nodiscard]] bool is_decoded_svg() const { return m_document_core.is_decoded_svg; }
 
     [[nodiscard]] bool is_pdf_viewer() const { return m_is_pdf_viewer; }
     void set_is_pdf_viewer() { m_is_pdf_viewer = true; }
 
-    void parse_html_from_a_string(Utf16String const&, void* configuration = nullptr);
-
     // The DevTools console of the document, a cell of the Rust bindings (see HTML/Scripting/DevToolsConsole.h), or
     // null until the document is first active.
     GC::Ptr<GC::ForeignCell> devtools_console() const { return m_devtools_console; }
     void set_devtools_console(GC::Ref<GC::ForeignCell> devtools_console) { m_devtools_console = devtools_console; }
 
-    GC::Ptr<DOM::Position> cursor_position() const;
-    void set_cursor_position_needs_repaint();
     Optional<CSSPixelRect> current_caret_rect();
-
-    i64 cursor_blink_cycle_start_time_ns() const { return m_document_core.cursor_blink_cycle_start_time_ns; }
 
     URL::Origin site_for_cookies() const;
 
@@ -1107,6 +807,7 @@ public:
     // frame of the compositor's shows them.
 
     void set_caret_hit_test_debug_rect(Optional<CSSPixelRect>);
+    Optional<CSSPixelRect> const& caret_hit_test_debug_rect() const { return m_caret_hit_test_debug_rect; }
 
     RenderingStats* rendering_stats() const { return m_rendering_stats.ptr(); }
     RenderingStats& ensure_rendering_stats() const;
@@ -1121,20 +822,6 @@ public:
     void update_view_transition_pseudo_element_styles();
     bool rendering_suppression_for_view_transitions() const { return m_rendering_suppression_for_view_transitions; }
     void set_rendering_suppression_for_view_transitions(bool);
-    CSS::StyleSheetState* dynamic_view_transition_style_sheet() const;
-    void ensure_dynamic_view_transition_style_sheet();
-
-    void reset_cursor_blink_cycle();
-
-    // AD-HOC: Whether a platform input-method composition is in progress in this document. Any input event fired for an
-    //         edit made with this set has isComposing=true — whichever path fires it: editing commands for an editing
-    //         host, or a text control's own value change. LocalNavigable sets+clears it around the composition session.
-
-    // The history of user editing actions in this document, created lazily by the first
-    // recorded editing command.
-    bool has_editing_history() const { return m_document_core.flags & RustFFI::DOCUMENT_HAS_EDITING_HISTORY; }
-    // https://w3c.github.io/editing/docs/execCommand/#state-override
-    bool has_command_overrides() const { return m_document_core.editing_flags & RustFFI::DOCUMENT_EDITING_HAS_COMMAND_OVERRIDES; }
 
     GC::Ptr<DOM::Document> container_document() const;
 
@@ -1142,8 +829,8 @@ public:
     [[nodiscard]] bool is_render_blocked() const;
 
     // AD-HOC: Whether a rendering update has rendered this document.
-    [[nodiscard]] bool has_been_rendered() const { return m_has_been_rendered; }
-    void set_has_been_rendered() { m_has_been_rendered = true; }
+    [[nodiscard]] bool has_been_rendered() const { return m_document_core.has_been_rendered; }
+    void set_has_been_rendered() { m_document_core.has_been_rendered = true; }
 
     // NB: libweb_rust keeps the fullscreen state of documents and elements, see Rust/src/dom/fullscreen.rs.
     // https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
@@ -1151,26 +838,16 @@ public:
     GC::Ptr<Element> fullscreen_element() const;
 
     void fully_exit_fullscreen();
-    void exit_fullscreen(Optional<HTML::CrossProcessId> requesting_navigable_id = {});
-
-    // https://w3c.github.io/picture-in-picture/#picture-in-picture-element
-    GC::Ptr<Element> picture_in_picture_element() const { return m_document_core.picture_in_picture_element; }
-    void set_picture_in_picture_element(GC::Ptr<Element>);
-    bool picture_in_picture_enabled() const;
-    void exit_picture_in_picture(GC::Ref<WebIDL::Promise>);
+    void exit_fullscreen(HTML::CrossProcessId const& requesting_navigable_id);
 
     Utf16String dump_display_list(Painting::DisplayListDumpOptions const&);
+    // Captures the image of an element for a view transition into `image`, an `Option<ViewTransitionImage>` of Rust's.
+    // The layout must be up to date.
+    // https://drafts.csswg.org/css-view-transitions-1/#capture-the-image
+    void capture_view_transition_image(Element&, bool is_document_element, void* image);
     Optional<Painting::ElementSnapshot> snapshot_element(Element&, Optional<CSSPixelSize> maximum_size = {}, Optional<CSSPixelPoint> point_in_viewport = {});
 
-    CSS::StyleScope style_scope() const { return CSS::StyleScope { const_cast<Document&>(*this) }; }
-
     bool content_blocking_enabled() const;
-    Utf16String const& content_blocker_style_sheet();
-    void invalidate_content_blocker_style_sheet();
-    void refresh_content_blocker_removals();
-    void queue_content_blocker_removals();
-    bool observes_content_blocker_removals() const { return m_document_core.observes_removals; }
-    bool content_blocker_style_sheet_may_need_refresh_for_class_or_id(Utf16FlyString const* id, ReadonlySpan<Utf16FlyString> class_names);
 
     GC::Ptr<HTML::CustomElementRegistry> custom_element_registry() const;
     void set_custom_element_registry(GC::Ptr<HTML::CustomElementRegistry>);
@@ -1208,14 +885,13 @@ protected:
     }
 
 private:
+    // Brings what a recording of the element alone reads up to date. Null for an element without a box to record.
+    Layout::Node const* prepare_to_record_element(Layout::BegunRead const&, Element&);
+
     void set_extra_flag(u8 flag, bool value)
     {
         m_document_core.extra_flags = static_cast<u8>(value ? (m_document_core.extra_flags | flag) : (m_document_core.extra_flags & ~flag));
     }
-
-    void report_accessibility_focus();
-
-    void queue_a_new_visibility_state_entry(HTML::VisibilityState, HighResolutionTime::DOMHighResTimeStamp timestamp);
 
     // Records the document's viewport for the host to publish, or, given `committed`, commits the recording.
     Optional<Painting::DisplayListRecording> start_recording(Layout::BegunRead const&, HTML::PaintConfig, Painting::PaintCommandCacheMode, Optional<Compositor::FlightPresentation>&& committed);
@@ -1223,23 +899,12 @@ private:
     // Whether the first round of a rendering update's layout may be sealed: list items that wait to be renumbered and top
     // layer work are the layout update's to do first.
     Layout::RustFFI::FfiLayoutUpdateInputs first_layout_round_inputs() const;
-    [[nodiscard]] bool can_keep_style_for_geometry_read(Layout::BegunRead const&);
 
-    friend class CSS::StyleScope;
-    friend struct CompositorAnimationUpdatePass;
-
-    void finish_animated_style_update();
-    void service_compositor_animation_wakeup(double timestamp);
-
-    void drain_style_update_that_flew(Layout::BegunRead const&);
     enum class FirstLayoutRound : u8 {
         DoesNotFly,
         Flies,
     };
     FirstLayoutRound let_first_layout_round_fly();
-    // Sets the effects whose animated style the next animated style update samples aside, and back again.
-    void set_aside_effects_needing_animated_style_update();
-    void restore_effects_needing_animated_style_update();
 
     void set_needs_repaint(InvalidateDisplayList = InvalidateDisplayList::PaintCommandsAndHitTestList);
 
@@ -1249,8 +914,6 @@ private:
     [[nodiscard]] bool has_layout_root() const { return has_layout_box(); }
     void tear_down_layout_tree();
 
-    void update_active_element();
-    bool needs_style_update_after_layout(Layout::BegunRead const& read);
     Layout::RustFFI::FfiLayoutUpdateHostCallbacks layout_update_host_callbacks();
     Layout::RustFFI::FfiPaintPreparationHostCallbacks paint_preparation_host_callbacks();
 
@@ -1260,11 +923,7 @@ private:
     };
     void after_layout_commit(Layout::BegunRead const& read, LayoutTreeChanged);
 
-    void run_unloading_cleanup_steps_of_other_specifications();
     void destroy_navigables_of_containers();
-    bool showing_an_unload_prompt_is_unlikely_to_be_annoying_deceptive_or_pointless() const;
-
-    void evaluate_media_rules();
 
     template<typename GetNotifier, typename... Args>
     void notify_each_document_observer(GetNotifier&& get_notifier, Args&&... args)
@@ -1282,7 +941,6 @@ private:
     void create_style_computer();
 
     bool has_open_flag(u8 flag) const { return m_document_core.open_flags & flag; }
-    void set_open_flag(u8 flag, bool value) { m_document_core.open_flags = static_cast<u8>(value ? (m_document_core.open_flags | flag) : (m_document_core.open_flags & ~flag)); }
 
     bool has_lifecycle_flag(RustFFI::DocumentLifecycleFlag flag) const { return m_document_core.lifecycle_flags & to_underlying(flag); }
 
@@ -1292,7 +950,7 @@ private:
         m_document_core.loading_flags = static_cast<u8>(value ? (m_document_core.loading_flags | to_underlying(flag)) : (m_document_core.loading_flags & ~to_underlying(flag)));
     }
 
-    // The counters behind Node::dom_tree_version() and Node::character_data_version(), for the document's tree, whose
+    // The counters behind Node::dom_tree_version() and of the character data, for the document's tree, whose
     // layout libweb_rust defines (see Rust/src/dom/tree_version.rs), which reads and moves them in place.
     // NB: In a union, so that Document(RustMadePrefix, ...) can leave it as libweb_rust made it.
     union {
@@ -1309,96 +967,25 @@ private:
 
     GC::Ref<Page> m_page;
     GC::Ptr<CSS::StyleComputer> m_style_computer;
-    GC::Ptr<Node> m_active_favicon;
-    GC::Ptr<HTML::Favicon> m_fallback_svg_favicon;
 
     GC::Ref<DOM::EventTarget> m_relevant_global_event_target;
 
     RefPtr<Layout::NodeArena> m_layout_node_arena;
-    NonnullOwnPtr<CommitMessages> m_commit_messages;
-    // Whether the document has built a layout tree since it last tore one down.
-    bool m_has_paint_state { false };
     mutable OwnPtr<RenderingStats> m_rendering_stats;
 
-    GC::Ptr<Node> m_hovered_node;
     GC::Ptr<Node> m_inspected_node;
-    GC::Ptr<Node> m_highlighted_node;
-    Optional<CSS::PseudoElement> m_highlighted_pseudo_element;
-
-    struct GridHighlight {
-        GC::Ptr<Node> node;
-        Painting::GridInspectorOverlayOptions options;
-    };
-
-    struct FlexboxHighlight {
-        GC::Ptr<Node> node;
-        Painting::FlexboxInspectorOverlayOptions options;
-    };
-
-    Vector<FlexboxHighlight> m_flexbox_highlights;
-    Vector<GridHighlight> m_grid_highlights;
-
-    Optional<Color> m_normal_link_color;
-    Optional<Color> m_active_link_color;
-    Optional<Color> m_visited_link_color;
-
-    // https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
-    u32 m_video_frame_request_callback_identifier { 0 };
-
-    struct PendingMarqueeFrame {
-        GC::Ref<Element> marquee;
-        u64 generation { 0 };
-    };
-    Vector<PendingMarqueeFrame> m_pending_marquee_frames;
 
     HTML::ScriptRegistry m_script_registry;
-
-    QuirksMode m_quirks_mode { QuirksMode::No };
-
-    // The declaration blocks of the document's style attributes, by their text.
-    CSS::RustInlineStyleBlocks m_inline_style_blocks;
-
-    void drop_shared_element_data_cache();
-    void* m_shared_element_data_cache { nullptr };
-    bool m_shared_element_data_cache_was_used { false };
-    RefPtr<Core::Timer> m_shared_element_data_cache_timer;
 
     Optional<CSS::PreferredColorScheme> m_svg_image_color_scheme;
     bool m_decoded_svg_holds_foreign_content { false };
 
-    // Attach each namespace's user-agent sheet when its first element connects. Keep it
-    // even if the element leaves, as changing the set invalidates every scope's rule cache.
-    CSS::NamespaceStyleSheets m_namespace_style_sheets { CSS::NamespaceStyleSheets::None };
-
-    bool m_parser_cannot_change_the_mode { false };
-
-    GC::Ptr<Element> m_active_element;
-    GC::Ptr<Element> m_accessibility_focus_target;
     GC::Ptr<Document> m_associated_inert_template_document;
 
     bool m_browsing_context_group_has_remote_contexts { false };
 
-    HashTable<NonnullRefPtr<CSS::StyleSheetImport>> m_pending_css_import_rules;
-
-    // Used by evaluate_media_queries_and_report_changes().
-    bool m_needs_media_rule_evaluation { false };
-
-    // The viewport sizes over which what was evaluated last answers the same. Evaluating in the environments lent to
-    // libweb_rust narrows them, and nothing is evaluated yet where they hold no size.
-    mutable CSS::Parser::ValueParserFFI::FfiSteadyViewport m_steady_viewport_for_media_query_lists {};
-    mutable CSS::Parser::ValueParserFFI::FfiSteadyViewport m_steady_viewport_for_media_rules {};
-
-    // Viewport axes whose readers have been marked since the last style update.
-    StyleEnvironmentChange m_invalidated_viewport_axes {};
-
-    bool m_has_completed_style_update { false };
-    // NB: Declared beside the flags above, so that they pack without padding.
-    bool m_suppresses_attribute_style_invalidation { false };
-    GC::WeakHashSet<Element> m_elements_with_viewport_dependent_style;
-
     bool m_is_pdf_viewer { false };
 
-    bool m_needs_animated_style_update { false };
     bool m_cursor_may_be_stale { false };
     bool m_reads_layout_as_it_flew { false };
     bool m_flown_layout_may_go_on { false };
@@ -1407,13 +994,6 @@ private:
     u64 m_svg_paint_resource_changes { 0 };
     u64 m_svg_paint_resource_changes_when_style_flew { 0 };
     u64 m_svg_paint_resource_changes_when_layout_flew { 0 };
-    bool m_is_updating_animated_style { false };
-    bool m_has_throttled_animation_style_update { false };
-    bool m_needs_throttled_animation_style_update_check { false };
-    bool m_force_throttled_animation_style_update { false };
-    Optional<u64> m_last_forced_throttled_animation_style_update_task_generation;
-    // The inputs the style update that flew was sealed with, which its drain takes its reactions in against.
-    Optional<CSS::StyleUpdateInputs> m_flown_style_update_inputs;
 
     // Document should not visit DocumentObserver to avoid leaks.
     // It's responsibility of object that requires DocumentObserver to keep it alive.
@@ -1432,68 +1012,14 @@ private:
     // https://html.spec.whatwg.org/multipage/dom.html#concept-document-permissions-policy
     PermissionsPolicy::PermissionsPolicy m_permissions_policy { PermissionsPolicy::PermissionsPolicy::empty_permissions_policy() };
 
-    // https://html.spec.whatwg.org/multipage/interaction.html#visibility-state
-
-    // https://w3c.github.io/selection-api/#dfn-selection
-
-    // OPTIMIZATION: Settled highlight styles, which nearly every style update finds, are known without calling into Rust.
-    bool highlight_styles_may_need_update() const
-    {
-        constexpr u16 flags = RustFFI::DOCUMENT_HIGHLIGHT_SELECTION_STYLE_NEEDS_UPDATE
-            | RustFFI::DOCUMENT_HIGHLIGHT_SEARCH_TEXT_STYLE_NEEDS_UPDATE
-            | RustFFI::DOCUMENT_HIGHLIGHT_SPELLING_ERROR_STYLE_NEEDS_UPDATE
-            | RustFFI::DOCUMENT_HIGHLIGHT_CUSTOM_STYLE_NEEDS_UPDATE
-            | RustFFI::DOCUMENT_HIGHLIGHT_CUSTOM_OBSERVERS_READ_STATIC_RANGES;
-        return m_document_core.highlight_flags & flags || m_document_core.highlight_styles_dom_tree_version != dom_tree_version();
-    }
-
-    // https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
-    // NB: libweb_rust keeps the list, which the document owns.
-    DOM::RustFFI::AvailableImages* m_list_of_available_images { nullptr };
-
-    // https://html.spec.whatwg.org/multipage/urls-and-fetching.html#lazy-load-intersection-observer
-    // Each Document has a lazy load intersection observer, initially set to null but can be set to an IntersectionObserver instance.
-    GC::Ptr<IntersectionObserver::IntersectionObserver> m_lazy_load_intersection_observer;
-
-    GC::Ptr<IntersectionObserver::IntersectionObserver> m_video_viewport_intersection_observer;
-
-    RefPtr<Core::Timer> m_compositor_animation_wakeup_timer;
-    Optional<MonotonicTime> m_compositor_animation_wakeup_deadline;
-    RefPtr<Core::Timer> m_compositor_animation_observation_timer;
-    bool m_force_visual_context_tree_rebuild_on_next_compositor_animation_update_for_testing { false };
-
     bool m_temporary_document_for_fragment_parsing { false };
 
-    HashMap<HTML::SharedResourceRequest::Key, GC::Ptr<HTML::SharedResourceRequest>> m_shared_resource_requests;
-
-    // The documents that use elements of this document refer to, by URL.
-    HashMap<URL::URL, GC::Ref<SVG::SVGResourceDocument>> m_svg_resource_documents;
-
-    // For a document that a use element's reference loaded, the document whose resource documents it shares.
-    GC::Ptr<Document> m_svg_resource_document_owner;
-    GC::Ptr<GC::ForeignCell> m_css_image_resources;
-
-    // The animations associated with the document's elements, and those associated with it during the current style
-    // stabilization epoch, none of which the document keeps alive.
-    // NB: The associated animations include those associated with elements in shadow trees, so they differ from
-    //     getAnimations().
-    Animations::RustFFI::DocumentAnimations* m_animations { nullptr };
-
     u64 m_timeline_declarations_generation { 0 };
-    Optional<double> m_last_animation_frame_timestamp;
-
-    // https://drafts.csswg.org/css-transitions-2/#current-transition-generation
-    size_t m_transition_generation { 0 };
 
     bool m_needs_scroll_container_resnap { false };
-    // Whether an image box handed the provider it owns after a layout update found its image already there, so it lays
-    // out again with it.
-    bool m_owed_image_provider_arrived_with_image { false };
     // Whether a layout update requested web faces its layout wanted, which may have resolved at once.
     bool m_requested_wanted_font_faces { false };
-    bool m_may_have_scroll_snap_areas { false };
     u64 m_wheel_event_listener_state_generation { 0 };
-    bool m_may_have_dom_paint_facts { false };
 
     // The hit-test items of the frame the document adopted last: their generation as the frame landed, and the
     // structural epoch of the visual context tree the frame was recorded against. None once something that can be hit
@@ -1506,30 +1032,11 @@ private:
     [[nodiscard]] bool hit_test_items_on_screen_are_as_adopted() const;
     Optional<CSSPixelRect> m_caret_hit_test_debug_rect;
 
-    mutable StyleUpdateStatistics m_style_update_statistics;
-
-    Vector<GC::Ref<Element>> m_elements_whose_assigned_slot_changed;
-    Vector<GC::Ref<Element>> m_elements_whose_assigned_slot_change_flew_past;
-
-    struct ContentBlockerRemovals;
-    OwnPtr<ContentBlockerRemovals> m_content_blocker_removals;
-    void apply_content_blocker_removals();
-    Optional<Utf16String> m_content_blocker_style_sheet;
-    // Class/id tokens already covered by the cached content blocker stylesheet.
-    HashTable<Utf16FlyString> m_content_blocker_style_sheet_checked_classes;
-    HashTable<Utf16FlyString> m_content_blocker_style_sheet_checked_ids;
-
     GC::Ptr<GC::ForeignCell> m_devtools_console;
-
-    // The cursor position most recently invalidated for caret painting, so that moving the caret to another node
-    // also repaints the node it moved away from.
-    GC::Ptr<DOM::Position> m_previously_repainted_cursor_position;
 
     Core::SharedVersion m_cookie_version { Core::INVALID_SHARED_VERSION };
     Optional<Core::SharedVersionIndex> m_cookie_version_index;
     Utf16String m_cookie;
-
-    bool m_has_been_rendered { false };
 
     // https://drafts.csswg.org/css-view-transitions-1/#document-rendering-suppression-for-view-transitions
     bool m_rendering_suppression_for_view_transitions { false };

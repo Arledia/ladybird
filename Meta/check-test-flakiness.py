@@ -2,6 +2,7 @@
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -23,9 +24,13 @@ from typing import Optional
 TEST_ROOT_RELATIVE = Path("Tests")
 WEB_TEST_ROOT_RELATIVE = TEST_ROOT_RELATIVE / "LibWeb"
 # CI uploads the test-dumps directory of test-web as an artifact.
-TIMED_OUT_RUNS_RELATIVE = WEB_TEST_ROOT_RELATIVE / "test-web" / "test-dumps" / "flakiness-timeouts"
+FAILED_RUNS_RELATIVE = WEB_TEST_ROOT_RELATIVE / "test-web" / "test-dumps" / "flakiness-failures"
 CGROUP_ROOT = Path("/sys/fs/cgroup")
 HARNESS_STATUS_POLL_INTERVAL_SECONDS = 0.1
+MAXIMUM_REPORTED_DIFFS = 5
+MAXIMUM_REPORTED_DIFF_LINES = 10
+MAXIMUM_REPORTED_LINE_LENGTH = 200
+UNREADABLE_RESULTS = "No results.js that can be read"
 MEMORY_POLL_INTERVAL_SECONDS = 0.25
 PROCESS_TERMINATION_TIMEOUT_SECONDS = 5
 SUITE_LIST_TIMEOUT_SECONDS = 60
@@ -156,17 +161,16 @@ def terminate_process(process):
     # Members of the process group can outlive its leader, so the group is killed once the leader has exited.
     stop_process_group(process)
     try:
-        output = process.communicate(timeout=PROCESS_TERMINATION_TIMEOUT_SECONDS)
+        process.communicate(timeout=PROCESS_TERMINATION_TIMEOUT_SECONDS)
     except subprocess.TimeoutExpired:
         stop_process_group(process, force=True)
         try:
-            return process.communicate(timeout=PROCESS_TERMINATION_TIMEOUT_SECONDS)
+            process.communicate(timeout=PROCESS_TERMINATION_TIMEOUT_SECONDS)
         except subprocess.TimeoutExpired:
             # A process outside the group still holds the output pipes open.
             process.wait()
-            return None, None
+        return
     stop_process_group(process, force=True)
-    return output
 
 
 def changed_test_files(repo_root, base_ref):
@@ -326,7 +330,7 @@ def discover_requested_web_tests(args, requested_paths, scratch_dir, deadline):
 
 def load_results(results_js_path):
     try:
-        text = results_js_path.read_text()
+        text = results_js_path.read_text(encoding="utf-8")
         # FIXME: Having a results json file would be preferable to this approach.
         text = re.sub(r"^\s*const\s+RESULTS_DATA\s*=\s*", "", text).strip().rstrip(";").strip()
         results = json.loads(text)
@@ -342,7 +346,7 @@ def load_results(results_js_path):
 
 def harness_status_count(harness_status_path, name):
     try:
-        status = harness_status_path.read_text(errors="replace")
+        status = harness_status_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -352,7 +356,7 @@ def harness_status_count(harness_status_path, name):
 
 def harness_status_completed_runs(harness_status_path, repeat):
     try:
-        status = harness_status_path.read_text(errors="replace")
+        status = harness_status_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
@@ -372,9 +376,46 @@ def harness_status_has_timeout(harness_status_path):
 
 def read_harness_status(harness_status_path):
     try:
-        return harness_status_path.read_text(errors="replace")
+        return harness_status_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
+
+
+def first_differing_lines(diff_path):
+    differing_lines = []
+    try:
+        with diff_path.open(encoding="utf-8", errors="replace") as diff:
+            # The first two lines name the files.
+            for line in itertools.islice(diff, 2, None):
+                if line.startswith(("-", "+")):
+                    differing_lines.append(line.rstrip("\n")[:MAXIMUM_REPORTED_LINE_LENGTH])
+                    if len(differing_lines) == MAXIMUM_REPORTED_DIFF_LINES:
+                        break
+    except OSError:
+        pass
+    return tuple(differing_lines)
+
+
+# Returns lines that say how each run failed, with the runs that failed alike taken together.
+def describe_failed_runs(results_dir, failed_entries):
+    runs_by_failure = {}
+    for entry in failed_entries:
+        name = entry.get("name", "")
+        result = str(entry.get("result"))
+        if "pixelErrors" in entry:
+            result += f" with {entry['pixelErrors']} wrong pixels, off by up to {entry.get('maxChannelDiff')}"
+        run = re.match(r"run-(\d+)/", name)
+        failure = (result, first_differing_lines(results_dir / f"{name}.diff.txt"))
+        runs_by_failure.setdefault(failure, []).append(int(run.group(1)) if run else 1)
+
+    description = []
+    reported_diffs = 0
+    for (result, differing_lines), runs in sorted(runs_by_failure.items(), key=lambda item: min(item[1])):
+        description.append(f"{result} in run {', '.join(map(str, sorted(runs)))}")
+        if differing_lines and reported_diffs < MAXIMUM_REPORTED_DIFFS:
+            description += [f"  {line}" for line in differing_lines]
+            reported_diffs += 1
+    return description
 
 
 @dataclass
@@ -387,21 +428,48 @@ class WebTest:
     def repeat(self):
         return self.args.repeat
 
-    def keep_timed_out_run(self, level, results_dir, status, stdout, stderr):
-        directory_name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.name)
+    def output_path(self, level, stream):
+        return self.results_root / f"j{level}.{stream}.txt"
+
+    def read_output(self, level, stream):
+        return self.output_path(level, stream).read_text(encoding="utf-8", errors="replace")
+
+    def keep_results(self, level, results_dir, description):
+        directory_name = re.sub(r"[^A-Za-z0-9._-]+", "_", self.name)[:150]
         digest = hashlib.sha256(self.name.encode()).hexdigest()[:8]
-        kept_dir = self.args.build_dir / TIMED_OUT_RUNS_RELATIVE / f"{directory_name}-{digest}-j{level}"
+        kept_dir = self.args.build_dir / FAILED_RUNS_RELATIVE / f"{directory_name}-{digest}-j{level}"
         try:
             shutil.rmtree(kept_dir, ignore_errors=True)
-            shutil.copytree(results_dir, kept_dir)
-            (kept_dir / "test-web.stdout.txt").write_text(stdout or "")
-            (kept_dir / "test-web.stderr.txt").write_text(stderr or "")
+            kept_dir.mkdir(parents=True)
+            for stream in ("stdout", "stderr"):
+                (kept_dir / f"test-web.{stream}.txt").write_text(self.read_output(level, stream), encoding="utf-8")
+            if results_dir.exists():
+                shutil.copytree(results_dir, kept_dir, dirs_exist_ok=True)
         except OSError as error:
-            log(f"  {self.name} at -j{level}: could not keep the results of the run that timed out: {error}")
-            return
-        log(f"  {self.name} at -j{level}: timed out, with its results kept in {kept_dir}")
-        if status:
-            log("\n".join(f"    {line}" for line in status.splitlines()))
+            log(f"  {self.name} at -j{level}: results could not be kept: {error}")
+        else:
+            log(f"  {self.name} at -j{level}: results kept in {kept_dir}")
+        for line in description:
+            log(f"    {line}")
+
+    def keep_interrupted_run(self, level, results_dir, reason):
+        results = load_results(results_dir / "results.js")
+        description = [reason, *(read_harness_status(results_dir / "harness-status.txt") or "").splitlines()]
+        if results is None:
+            description.append(UNREADABLE_RESULTS)
+        else:
+            description += describe_failed_runs(results_dir, list(self.failed_entries(results)))
+        self.keep_results(level, results_dir, description)
+
+    def failed_entries(self, results):
+        # The results name a variant with an @ where the test name has a ?.
+        result_name = self.name.replace("?", "@", 1)
+        for entry in results.get("tests", []):
+            if entry.get("result") == "Skipped":
+                continue
+            name = re.sub(r"^run-\d+/", "", entry.get("name", ""))
+            if name == result_name or ("?" not in self.name and name.startswith(result_name + "@")):
+                yield entry
 
     def run(self, level, deadline):
         results_dir = self.results_root / f"j{level}"
@@ -429,43 +497,47 @@ class WebTest:
         if remaining is not None and remaining <= 0:
             return None
 
-        process = subprocess.Popen(
-            command,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            errors="replace",
-            start_new_session=True,
-        )
+        # The output goes to files, since a process that outlives test-web can keep a pipe open.
+        self.results_root.mkdir(parents=True, exist_ok=True)
+        with open(self.output_path(level, "stdout"), "wb") as stdout:
+            with open(self.output_path(level, "stderr"), "wb") as stderr:
+                process = subprocess.Popen(command, stdout=stdout, stderr=stderr, start_new_session=True)
         detected_timeout = False
         status_at_timeout = None
+        stopped_by_deadline = False
         try:
             while True:
                 remaining = None if deadline is None else deadline - time.monotonic()
                 if remaining is not None and remaining <= 0:
                     terminate_process(process)
-                    log(f"  {self.name} at -j{level}: deadline reached, skipped.")
-                    return None
+                    stopped_by_deadline = True
+                    break
 
                 poll_timeout = HARNESS_STATUS_POLL_INTERVAL_SECONDS
                 if remaining is not None:
                     poll_timeout = min(poll_timeout, remaining)
 
                 try:
-                    stdout, stderr = process.communicate(timeout=poll_timeout)
+                    process.wait(timeout=poll_timeout)
                     break
                 except subprocess.TimeoutExpired:
                     if harness_status_has_timeout(results_dir / "harness-status.txt"):
                         detected_timeout = True
                         status_at_timeout = read_harness_status(results_dir / "harness-status.txt")
-                        stdout, stderr = terminate_process(process)
+                        terminate_process(process)
                         break
         except BaseException:
             if process.returncode is None:
                 terminate_process(process)
+                self.keep_interrupted_run(level, results_dir, "Stopped along with the check")
             else:
                 stop_process_group(process, force=True)
             raise
+
+        if stopped_by_deadline:
+            log(f"  {self.name} at -j{level}: deadline reached, skipped.")
+            self.keep_interrupted_run(level, results_dir, "Stopped by the deadline")
+            return None
 
         runs = harness_status_completed_runs(results_dir / "harness-status.txt", self.repeat)
 
@@ -473,27 +545,28 @@ class WebTest:
         results = load_results(results_path)
         if results is None:
             if detected_timeout:
-                self.keep_timed_out_run(level, results_dir, status_at_timeout, stdout, stderr)
+                description = ["Timeout", *(status_at_timeout or "").splitlines()]
+                self.keep_results(level, results_dir, description)
                 return LevelResult(level=level, repeat=self.repeat, runs=None, failures=1, timed_out=True)
-            log(stdout)
-            log(stderr)
+            log(self.read_output(level, "stdout"))
+            log(self.read_output(level, "stderr"))
+            self.keep_results(level, results_dir, [UNREADABLE_RESULTS])
             raise RuntimeError(f"Could not parse {results_path} for {self.name} at -j{level}")
 
-        # The results name a variant with an @ where the test name has a ?.
-        result_name = self.name.replace("?", "@", 1)
-        failures = 0
-        timed_out = detected_timeout
-        for entry in results.get("tests", []):
-            if entry.get("result") == "Skipped":
-                continue
-            name = re.sub(r"^run-\d+/", "", entry.get("name", ""))
-            if name == result_name or ("?" not in self.name and name.startswith(result_name + "@")):
-                failures += 1
-                timed_out = timed_out or entry.get("result") == "Timeout"
-        if timed_out:
-            status = status_at_timeout or read_harness_status(results_dir / "harness-status.txt")
-            self.keep_timed_out_run(level, results_dir, status, stdout, stderr)
-        return LevelResult(level=level, repeat=self.repeat, runs=runs, failures=failures, timed_out=timed_out)
+        failed_entries = list(self.failed_entries(results))
+        timed_out = detected_timeout or any(entry.get("result") == "Timeout" for entry in failed_entries)
+        if failed_entries or timed_out:
+            description = describe_failed_runs(results_dir, failed_entries)
+            if timed_out:
+                status = status_at_timeout or read_harness_status(results_dir / "harness-status.txt")
+                description += (status or "").splitlines()
+            self.keep_results(level, results_dir, description)
+        elif process.returncode != 0 and all(entry.get("result") == "Skipped" for entry in results.get("tests", [])):
+            description = [f"test-web exited with status {process.returncode}, although no run failed"]
+            self.keep_results(level, results_dir, description)
+        return LevelResult(
+            level=level, repeat=self.repeat, runs=runs, failures=len(failed_entries), timed_out=timed_out
+        )
 
 
 # Returns the directories of this process's cgroup and its ancestors, since a limit on any of them applies.

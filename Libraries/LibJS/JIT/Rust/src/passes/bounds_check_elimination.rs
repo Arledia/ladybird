@@ -5,7 +5,10 @@
  */
 
 //! Bounds check elimination: bounds checks of indices whose ranges are
-//! known to be within the count go away.
+//! known to be within the count go away. Checks of both ends of a group
+//! whose size is a power of two, like the four components of a pixel that
+//! starts at `i * 4`, become one check of its start against the count
+//! rounded down to whole groups.
 //!
 //! The ranges come from loop induction variables and from int32 arithmetic
 //! on them. An induction variable is a loop header phi that starts at a
@@ -13,9 +16,11 @@
 //! where the back edge is only taken while the grown value compares below a
 //! constant bound, like the counters of loops that test at their bottom
 //! (`do { ... } while (++i != 1024)`). Its values then lie between its
-//! start and the bound. Arithmetic on values of known ranges has a known
-//! range where it cannot overflow: additions, subtractions, shifts by
-//! constants and masks with constants.
+//! start and the bound. Even without a known bound, a checked increment
+//! preserves the lower bound of the start, and a checked decrement the
+//! upper bound. Arithmetic on values of known ranges has a known
+//! range where it cannot overflow. The results of checked arithmetic
+//! also exclude overflowing values, since they exit.
 //!
 //! The pass runs after loop invariant code motion, which gives every loop
 //! one entry: a header phi's first input comes from outside the loop, and
@@ -90,28 +95,23 @@ impl Range {
         self.min <= value && value <= self.max
     }
 
-    /// The range of the sum of values of `self` and `other`, if it is
-    /// within the int32 range.
-    fn sum(self, other: Self) -> Option<Self> {
-        Self::new(self.min + other.min, self.max + other.max)
-    }
-
-    /// The range of the difference of values of `self` and `other`, if it
-    /// is within the int32 range.
-    fn difference(self, other: Self) -> Option<Self> {
-        Self::new(self.min - other.max, self.max - other.min)
-    }
-
-    /// The range of the product of values of `self` and `other`, if it is
-    /// within the int32 range.
-    fn product(self, other: Self) -> Option<Self> {
-        let products = [
-            self.min * other.min,
-            self.min * other.max,
-            self.max * other.min,
-            self.max * other.max,
-        ];
-        Self::new(*products.iter().min()?, *products.iter().max()?)
+    /// Mathematical bounds before checking for overflow. Even a product
+    /// of two int32s fits in i64.
+    fn arithmetic(self, op: BinaryOp, rhs: Self) -> (i64, i64) {
+        match op {
+            BinaryOp::Add => (self.min + rhs.min, self.max + rhs.max),
+            BinaryOp::Sub => (self.min - rhs.max, self.max - rhs.min),
+            BinaryOp::Mul => {
+                let products = [
+                    self.min * rhs.min,
+                    self.min * rhs.max,
+                    self.max * rhs.min,
+                    self.max * rhs.max,
+                ];
+                (*products.iter().min().unwrap(), *products.iter().max().unwrap())
+            }
+            _ => unreachable!("only additions, subtractions and multiplications have arithmetic bounds"),
+        }
     }
 }
 
@@ -137,6 +137,17 @@ fn fixed_range(op: &Op) -> Option<Range> {
     }
 }
 
+/// How many values deep a range is computed. Operands further away have no
+/// known range, so that long chains of arithmetic don't overflow the stack.
+const MAX_RANGE_DEPTH: usize = 128;
+
+struct Counter {
+    step: i64,
+    exits_on_overflow: bool,
+    /// The comparison with a constant on the back edge of an increasing counter.
+    bound: Option<(Comparison, i64)>,
+}
+
 struct Ranges<'a, 'd> {
     graph: &'a Graph<'a>,
     dominators: &'a Dominators<'d>,
@@ -146,20 +157,34 @@ struct Ranges<'a, 'd> {
     /// would give them.
     assumed: &'a ZoneMap<'a, NodeId, Range>,
     known: ZoneMap<'a, NodeId, Option<Range>>,
+    /// How many ranges are being computed.
+    depth: usize,
 }
 
 impl Ranges<'_, '_> {
     fn of(&mut self, value: NodeId) -> Option<Range> {
+        // A constant needs no entry in the range cache.
+        if self.graph.node(value).repr != Some(Repr::Int32) {
+            return None;
+        }
+        if let Some(constant) = self.constant(value) {
+            return Range::new(constant, constant);
+        }
         if let Some(range) = self.assumed.get(&value) {
             return Some(*range);
         }
         if let Some(range) = self.known.get(&value) {
             return *range;
         }
+        if self.depth == MAX_RANGE_DEPTH {
+            return None;
+        }
         // NB: Cycles through phis that are no induction variables have no
         //     range; a phi in progress has none until it is done.
         self.known.insert(value, None);
+        self.depth += 1;
         let range = self.compute(value);
+        self.depth -= 1;
         self.known.insert(value, range);
         range
     }
@@ -170,12 +195,6 @@ impl Ranges<'_, '_> {
 
     fn compute(&mut self, value: NodeId) -> Option<Range> {
         let node = self.graph.node(value);
-        if node.repr != Some(Repr::Int32) {
-            return None;
-        }
-        if let Some(constant) = self.constant(value) {
-            return Range::new(constant, constant);
-        }
         // NB: A value past its bounds check is below the count, and other
         //     refinements keep the range of what they refine.
         if bounds_index(&node.op) {
@@ -201,8 +220,18 @@ impl Ranges<'_, '_> {
             Op::Int32Binary { op } | Op::Int32WrappingBinary { op } => {
                 let (lhs, rhs) = (node.inputs[0], node.inputs[1]);
                 match op {
-                    BinaryOp::Add => self.of(lhs)?.sum(self.of(rhs)?),
-                    BinaryOp::Sub => self.of(lhs)?.difference(self.of(rhs)?),
+                    BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul => {
+                        let lhs = self.of(lhs).unwrap_or(Range::INT32);
+                        let rhs = self.of(rhs).unwrap_or(Range::INT32);
+                        let (min, max) = lhs.arithmetic(op, rhs);
+                        // Checked operations exit on overflow. For example, x - 4
+                        // can produce at most INT32_MAX - 4, even for an unknown x.
+                        if matches!(node.op, Op::Int32Binary { .. }) {
+                            Range::new(min.max(Range::INT32.min), max.min(Range::INT32.max))
+                        } else {
+                            Range::new(min, max)
+                        }
+                    }
                     BinaryOp::LeftShift => {
                         let (lhs, shift) = (self.of(lhs)?, self.constant(rhs)? & 31);
                         Range::new(lhs.min << shift, lhs.max << shift)
@@ -212,7 +241,6 @@ impl Ranges<'_, '_> {
                         let lhs = self.of(lhs).unwrap_or(Range::INT32);
                         Range::new(lhs.min >> shift, lhs.max >> shift)
                     }
-                    BinaryOp::Mul => self.of(lhs)?.product(self.of(rhs)?),
                     // NB: Shifting any int32 right as an unsigned number by
                     //     at least one leaves a non-negative int32.
                     BinaryOp::UnsignedRightShift => {
@@ -294,10 +322,11 @@ impl Ranges<'_, '_> {
         if !is_left_shift || self.constant(scaled_node.inputs[1])? & 31 != amount {
             return None;
         }
-        // NB: Known ranges of the shifted value and the sum mean neither
-        //     overflowed.
-        self.of(scaled)?;
-        self.of(node.inputs[0])?;
+        // NB: The range of a checked sum says nothing about overflow, as it
+        //     leaves out the sums that exit. The rewritten shift doesn't use
+        //     the sum, so that nothing may be left that exits.
+        let scaled_range = self.of(scaled)?;
+        Range::new(scaled_range.min + offset, scaled_range.max + offset)?;
         Some((scaled_node.inputs[0], offset >> amount))
     }
 
@@ -317,9 +346,8 @@ impl Ranges<'_, '_> {
         })
     }
 
-    /// The step, the comparison and the bound of the loop header phi `phi`,
-    /// if it is shaped like an induction variable, whatever its start.
-    fn induction_step(&self, phi: NodeId) -> Option<(i64, Comparison, i64)> {
+    /// How the loop header phi `phi` changes from one iteration to the next.
+    fn counter(&self, phi: NodeId) -> Option<Counter> {
         let block = *self.phi_blocks.get(&phi)?;
         let inputs = &self.graph.node(phi).inputs;
         let predecessors = &self.graph.block(block).predecessors;
@@ -327,26 +355,35 @@ impl Ranges<'_, '_> {
         {
             return None;
         }
-        let next = self.graph.unrefined(inputs[1]);
-        let next_node = self.graph.node(next);
-        let step = match next_node.op {
-            Op::Int32Binary { op: BinaryOp::Add } | Op::Int32WrappingBinary { op: BinaryOp::Add }
-                if self.graph.unrefined(next_node.inputs[0]) == phi =>
-            {
-                self.constant(next_node.inputs[1]).filter(|step| *step > 0)?
-            }
-            _ => return None,
+        let (step, exits_on_overflow) = self.graph.int32_step(phi, inputs[1])?;
+        let bound = if step > 0 {
+            self.back_edge_condition(predecessors[1], self.graph.unrefined(inputs[1]))
+        } else {
+            None
         };
-        let (comparison, bound) = self.back_edge_condition(predecessors[1], next)?;
-        Some((step, comparison, bound))
+        Some(Counter {
+            step,
+            exits_on_overflow,
+            bound,
+        })
     }
 
-    /// The range of the loop header phi `phi`, if it is an induction
-    /// variable that grows by a constant step while the grown value stays
-    /// below a constant bound.
+    /// The range of the loop header phi `phi`, if it is an induction variable.
     fn induction_variable(&mut self, phi: NodeId) -> Option<Range> {
-        let (step, comparison, bound) = self.induction_step(phi)?;
+        let counter = self.counter(phi)?;
+        let step = counter.step;
         let start = self.of(self.graph.node(phi).inputs[0])?;
+        // A checked update cannot wrap past the start of the counter.
+        let Some((comparison, bound)) = counter.bound else {
+            if !counter.exits_on_overflow {
+                return None;
+            }
+            return if step > 0 {
+                Range::new(start.min, Range::INT32.max)
+            } else {
+                Range::new(Range::INT32.min, start.max)
+            };
+        };
         // NB: The phi's values are its start, and grown values for which the
         //     back edge was taken.
         let last = match comparison {
@@ -362,8 +399,10 @@ impl Ranges<'_, '_> {
             _ => return None,
         };
         let max = start.max.max(last);
-        // NB: Growing the last value must not overflow either.
-        Range::new(max, max + step)?;
+        // A wrapping increment must not overflow even on the last iteration.
+        if !counter.exits_on_overflow {
+            Range::new(max, max + step)?;
+        }
         Range::new(start.min, max)
     }
 
@@ -377,27 +416,15 @@ impl Ranges<'_, '_> {
         let [branch_block] = self.graph.block(source).predecessors[..] else {
             return None;
         };
-        let branch = self.graph.control(branch_block);
-        let Op::Branch {
-            condition: BranchCondition::Bool,
-            if_true,
-            if_false,
-        } = branch.op
-        else {
-            return None;
-        };
-        let compare = self.graph.node(self.graph.unrefined(branch.inputs[0]));
-        let Op::Int32Compare { comparison } = compare.op else {
-            return None;
-        };
-        if self.graph.unrefined(compare.inputs[0]) != next {
+        let branch = self.graph.int32_branch(branch_block)?;
+        if branch.lhs != next {
             return None;
         }
-        let bound = self.constant(compare.inputs[1])?;
-        let comparison = if if_true == source {
-            comparison
-        } else if if_false == source {
-            match comparison {
+        let bound = self.constant(branch.rhs)?;
+        let comparison = if branch.if_true == source {
+            branch.comparison
+        } else if branch.if_false == source {
+            match branch.comparison {
                 Comparison::GreaterThanEquals => Comparison::LessThan,
                 Comparison::GreaterThan => Comparison::LessThanEquals,
                 Comparison::StrictlyEquals => Comparison::StrictlyInequals,
@@ -435,42 +462,110 @@ impl Ranges<'_, '_> {
     }
 }
 
-/// Account for a bounds check and return whether previous checks in
-/// this block already imply it. Keep just the most recent base: checks
-/// of i and i+3 cover the i+1 and i+2 often accessed after them.
+/// The value that `index` is computed from with constant additions and right
+/// shifts, and the range that it is in exactly where `index` is in `range`.
 ///
-/// An in-bounds `x + k` puts x in [-k, count - 1 - k]. This holds even
-/// for a wrapping addition if the whole interval fits in an int32:
-/// subtracting k from the checked index then cannot wrap.
-fn already_checked(graph: &Graph, previous: &mut Option<(NodeId, Range)>, index: NodeId, count: i32) -> bool {
-    let node = graph.node(index);
-    let (base, offset) = match node.op {
-        Op::Int32Binary { op } | Op::Int32WrappingBinary { op }
-            if matches!(op, BinaryOp::Add | BinaryOp::Sub)
-                && let Some(offset) = graph.int32_constant(node.inputs[1]) =>
-        {
-            let offset = i64::from(offset);
-            (
-                graph.unrefined(node.inputs[0]),
-                if op == BinaryOp::Add { offset } else { -offset },
-            )
-        }
-        _ => (index, 0),
-    };
-    let Some(mut range) = Range::new(-offset, i64::from(count) - 1 - offset) else {
+/// This holds even for a wrapping addition if the whole interval fits in an
+/// int32: subtracting the constant from the index then cannot wrap.
+fn range_of_base(graph: &Graph, index: NodeId, range: Range) -> (NodeId, Range) {
+    // NB: This covers ((x + a) >> s) + b, which is what heap accesses of
+    //     compiled C++ look like. A limit keeps long chains cheap.
+    const MAX_STEPS: usize = 3;
+
+    let (mut base, mut range) = (index, range);
+    for _ in 0..MAX_STEPS {
+        let node = graph.node(base);
+        let (Op::Int32Binary { op } | Op::Int32WrappingBinary { op }) = node.op else {
+            break;
+        };
+        let Some(constant) = graph.int32_constant(node.inputs[1]) else {
+            break;
+        };
+        let offset = i64::from(constant);
+        let shift = constant & 31;
+        let of_input = match op {
+            BinaryOp::Add => Range::new(range.min - offset, range.max - offset),
+            BinaryOp::Sub => Range::new(range.min + offset, range.max + offset),
+            // NB: Shifting as an unsigned number never leaves a negative
+            //     value, so negative ones have no range of the input.
+            BinaryOp::UnsignedRightShift if range.min < 0 => None,
+            BinaryOp::RightShift | BinaryOp::UnsignedRightShift => {
+                Range::new(range.min << shift, ((range.max + 1) << shift) - 1)
+            }
+            _ => None,
+        };
+        let Some(of_input) = of_input else {
+            break;
+        };
+        (base, range) = (graph.unrefined(node.inputs[0]), of_input);
+    }
+    (base, range)
+}
+
+/// Keep the most recent base. Dominating checks of i and i+3 cover
+/// the i+1 and i+2 often accessed after them.
+fn already_checked(
+    graph: &Graph,
+    dominators: &mut Dominators,
+    previous: &mut Option<(BlockId, NodeId, Range)>,
+    block: BlockId,
+    index: NodeId,
+    count: i32,
+) -> bool {
+    let Some(in_bounds) = Range::new(0, i64::from(count) - 1) else {
         return false;
     };
-    if let Some((last_base, known)) = *previous
+    let (base, mut range) = range_of_base(graph, index, in_bounds);
+    if let Some((last, last_base, known)) = *previous
         && last_base == base
         && let Some(narrower) = known.intersection(range)
     {
-        if narrower == known {
-            return true;
+        dominators.ensure_numbered(graph);
+        if last == block || dominators.dominates(last, block) {
+            if narrower == known {
+                return true;
+            }
+            range = narrower;
         }
-        range = narrower;
     }
-    *previous = Some((base, range));
+    *previous = Some((block, base, range));
     false
+}
+
+/// The size of the group of elements that starts at `index`, if that is a
+/// multiple of a power of two like `i * 4` or `i << 2`.
+fn group_size(graph: &Graph, index: NodeId) -> Option<u32> {
+    let node = graph.node(index);
+    let (Op::Int32Binary { op } | Op::Int32WrappingBinary { op }) = node.op else {
+        return None;
+    };
+    let constant = graph.int32_constant(node.inputs[1])?;
+    let size = match op {
+        BinaryOp::Mul => constant.unsigned_abs(),
+        BinaryOp::LeftShift => 1 << (constant & 31),
+        _ => return None,
+    };
+    (size > 1 && size.is_power_of_two()).then_some(size)
+}
+
+/// The constant that `index` adds to `base`, if it is such a sum.
+fn offset_from(graph: &Graph, index: NodeId, base: NodeId) -> Option<u32> {
+    let node = graph.node(index);
+    let (Op::Int32Binary { op: BinaryOp::Add } | Op::Int32WrappingBinary { op: BinaryOp::Add }) = node.op else {
+        return None;
+    };
+    if graph.unrefined(node.inputs[0]) != base {
+        return None;
+    }
+    u32::try_from(graph.int32_constant(node.inputs[1])?).ok()
+}
+
+/// A group of elements whose start is checked, but whose end is not yet.
+struct Group {
+    first_check: NodeId,
+    start: NodeId,
+    count: NodeId,
+    size: u32,
 }
 
 /// Whether `op` makes its input 0 below its input 1 as unsigned numbers:
@@ -515,14 +610,13 @@ fn entering_counters<'w>(
     work: &'w Zone,
 ) -> ZoneMap<'w, NodeId, Range> {
     let mut entering = ZoneMap::new_in(work);
-    if graph.osr_entries.is_empty() {
+    if graph.osr_entries.is_empty() || phi_blocks.is_empty() {
         return entering;
     }
-    let osr_only = osr_only_blocks(graph, work);
-    let mut block_of = ZoneMap::new_in(work);
-    for (index, block) in graph.blocks.iter().enumerate() {
-        for node in &block.body {
-            block_of.insert(*node, index);
+    let mut osr_only = ZoneBitSet::new_in(graph.nodes.len(), work);
+    for block in osr_only_blocks(graph, work).iter() {
+        for node in &graph.blocks[block].body {
+            osr_only.insert(node.index());
         }
     }
     let none = ZoneMap::new_in(work);
@@ -532,11 +626,12 @@ fn entering_counters<'w>(
         phi_blocks,
         assumed: &none,
         known: ZoneMap::new_in(work),
+        depth: 0,
     };
     let mut pending = ZoneVec::new_in(work);
     let mut seen = ZoneBitSet::new_in(graph.nodes.len(), work);
     for phi in phi_blocks.keys() {
-        let Some((_, comparison, bound)) = ranges.induction_step(*phi) else {
+        let Some((comparison, bound)) = ranges.counter(*phi).and_then(|counter| counter.bound) else {
             continue;
         };
         if bound <= 0
@@ -569,10 +664,7 @@ fn entering_counters<'w>(
             let failed_before = graph
                 .exit_sites
                 .contains(&(state.executable, state.pc, ExitKind::OutOfBounds));
-            if node.op == Op::CheckInt32
-                && !failed_before
-                && block_of.get(&value).is_some_and(|block| osr_only.contains(*block))
-            {
+            if node.op == Op::CheckInt32 && !failed_before && osr_only.contains(value.index()) {
                 let range = Range::new(0, bound - 1).expect("the bound is a positive int32");
                 match entering.get_mut(&value) {
                     Some(assumed) => assumed.max = assumed.max.min(range.max),
@@ -595,37 +687,88 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
     // NB: For every index that bounds checks and branches check, where
     //     those checks are and the counts.
     let mut bounded: ZoneMap<NodeId, ZoneVec<(BlockId, usize, NodeId)>> = ZoneMap::new_in(work);
+    let mut previous = None;
+    let mut group: Option<Group> = None;
+    let mut group_checks = ZoneVec::new_in(work);
+    // NB: The first checks of whole groups, and for every count the size
+    //     of the groups that it is rounded down to.
+    let mut whole_groups = ZoneVec::new_in(work);
+    let mut group_sizes: ZoneMap<NodeId, u32> = ZoneMap::new_in(work);
     for (index, block) in graph.blocks.iter().enumerate() {
-        for phi in &block.phis {
-            phi_blocks.insert(*phi, BlockId::from_index(index));
+        let block_id = BlockId::from_index(index);
+        // NB: A group goes on from the previous block only if that always
+        //     comes here, since a branch could skip the end of the group.
+        if group.is_some() {
+            let last = BlockId::from_index(index - 1);
+            if block.predecessors[..] != [last] || !matches!(graph.control(last).op, Op::Jump { .. }) {
+                group = None;
+            }
         }
-        let mut previous = None;
+        for phi in &block.phis {
+            phi_blocks.insert(*phi, block_id);
+        }
         for (position, node) in block.body.iter().enumerate() {
             let check = graph.node(*node);
             if bounds_index(&check.op) {
                 let input = graph.unrefined(check.inputs[0]);
                 bounded.entry(input).or_insert_with(|| ZoneVec::new_in(work)).push((
-                    BlockId::from_index(index),
+                    block_id,
                     position,
                     check.inputs[1],
                 ));
                 if check.op == Op::CheckBounds
                     && let Some(count) = graph.int32_constant(check.inputs[1])
                 {
-                    if already_checked(graph, &mut previous, input, count) {
+                    if already_checked(graph, dominators, &mut previous, block_id, input, count) {
                         passing.push(*node);
                     } else {
                         checks.push(*node);
+                    }
+                } else if check.op == Op::CheckBounds
+                    && matches!(graph.node(check.inputs[1]).op, Op::Uint32Min | Op::LoadTypedArrayLength)
+                {
+                    let count = check.inputs[1];
+                    if let Some(size) = group_size(graph, input) {
+                        group = Some(Group {
+                            first_check: *node,
+                            start: input,
+                            count,
+                            size,
+                        });
+                        group_checks.clear();
+                    } else if let Some(Group {
+                        first_check,
+                        start,
+                        count: group_count,
+                        size,
+                    }) = group
+                        && group_count == count
+                        && let Some(offset) = offset_from(graph, input, start)
+                        && (1..size).contains(&offset)
+                    {
+                        group_checks.push(*node);
+                        // NB: The start is a multiple of the size, so adding an
+                        //     offset below the size cannot wrap. The end of the
+                        //     group is then below the count exactly where the
+                        //     start is below the count rounded down. A count is
+                        //     only rounded down to one size.
+                        if offset == size - 1 {
+                            if *group_sizes.entry(count).or_insert(size) == size {
+                                whole_groups.push((first_check, count, size));
+                                passing.extend(group_checks.iter().copied());
+                            }
+                            group = None;
+                        }
                     }
                 }
             }
             match check.op {
                 Op::Int32Binary {
                     op: BinaryOp::RightShift,
-                } => shifts.push((*node, BlockId::from_index(index))),
+                } => shifts.push((*node, block_id)),
                 Op::Int32Binary {
                     op: BinaryOp::Add | BinaryOp::Sub | BinaryOp::Mul,
-                } => arithmetic.push((*node, BlockId::from_index(index), position)),
+                } => arithmetic.push((*node, block_id, position)),
                 // A byte store to a clamped array only needs to clamp once.
                 Op::StoreElementAt {
                     kind: ElementsKind::TypedArray(TypedArrayElement::Uint8Clamped),
@@ -640,8 +783,8 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
             }
         }
     }
-    // NB: Only bounds checks against constant counts can go away, and only
-    //     operations whose operands may have ranges (see `Ranges::compute()`)
+    // NB: Only bounds checks against constant counts need range analysis, and
+    //     only operations whose operands may have ranges (see `Ranges::compute()`)
     //     can stop checking for overflow. The others need no analysis.
     let may_have_range = |value: NodeId| {
         let value = graph.unrefined(value);
@@ -666,6 +809,7 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
         phi_blocks: &phi_blocks,
         assumed: &entering,
         known: ZoneMap::new_in(work),
+        depth: 0,
     };
     let implied = passing.len();
     passing.extend(checks.iter().copied().filter(|check| {
@@ -717,16 +861,13 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
             range
         };
         let operands = operand(node_data.inputs[0]).and_then(|lhs| Some((lhs, operand(node_data.inputs[1])?)));
-        let is_exact = operands.is_some_and(|(lhs, rhs)| match op {
-            BinaryOp::Add => lhs.sum(rhs).is_some(),
-            BinaryOp::Sub => lhs.difference(rhs).is_some(),
-            BinaryOp::Mul => {
-                // Only zero times a negative number produces -0. This rules out squares, too.
-                let can_be_negative_zero = node_data.inputs[0] != node_data.inputs[1]
-                    && ((lhs.min < 0 && rhs.contains(0)) || (rhs.min < 0 && lhs.contains(0)));
-                !can_be_negative_zero && lhs.product(rhs).is_some()
-            }
-            _ => unreachable!("only additions, subtractions and multiplications are collected"),
+        let is_exact = operands.is_some_and(|(lhs, rhs)| {
+            // Only zero times a negative number produces -0. This rules out squares, too.
+            let can_be_negative_zero = op == BinaryOp::Mul
+                && node_data.inputs[0] != node_data.inputs[1]
+                && ((lhs.min < 0 && rhs.contains(0)) || (rhs.min < 0 && lhs.contains(0)));
+            let (min, max) = lhs.arithmetic(op, rhs);
+            !can_be_negative_zero && Range::new(min, max).is_some()
         });
         if is_exact {
             exact.push((node, start, exact_counts.len()));
@@ -740,28 +881,58 @@ pub fn run(graph: &mut Graph, work: &Zone, dominators: &mut Dominators) {
     // NB: Only the entering counters that the removed checks, the
     //     rewritten shifts and the operations that stop checking for overflow
     //     relied on get checked where they enter.
-    let mut used = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let mut visited = ZoneBitSet::new_in(graph.nodes.len(), work);
-    let mut pending = ZoneVec::new_in(work);
-    for check in &passing[implied..] {
-        ranges.assumptions_of(graph.node(*check).inputs[0], &mut used, &mut visited, &mut pending);
+    let mut guards = ZoneVec::new_in(work);
+    if !entering.is_empty() {
+        let mut used = ZoneBitSet::new_in(graph.nodes.len(), work);
+        let mut visited = ZoneBitSet::new_in(graph.nodes.len(), work);
+        let mut pending = ZoneVec::new_in(work);
+        for check in &passing[implied..] {
+            ranges.assumptions_of(graph.node(*check).inputs[0], &mut used, &mut visited, &mut pending);
+        }
+        for (shift, ..) in &scaled {
+            ranges.assumptions_of(*shift, &mut used, &mut visited, &mut pending);
+        }
+        for (node, start, end) in &exact {
+            ranges.assumptions_of(*node, &mut used, &mut visited, &mut pending);
+            for count in &exact_counts[*start..*end] {
+                ranges.assumptions_of(*count, &mut used, &mut visited, &mut pending);
+            }
+        }
+        guards.extend(
+            entering
+                .iter()
+                .filter(|(value, _)| used.contains(value.index()))
+                .map(|(value, range)| (*value, range.max + 1)),
+        );
     }
-    for (shift, ..) in &scaled {
-        ranges.assumptions_of(*shift, &mut used, &mut visited, &mut pending);
+
+    // NB: The rounded counts are next to the counts, which are often outside
+    //     of the loop that the checks are in.
+    let mut limits: ZoneMap<NodeId, NodeId> = ZoneMap::new_in(work);
+    for (check, count, size) in whole_groups.iter().copied() {
+        let limit = match limits.get(&count) {
+            Some(limit) => *limit,
+            None => {
+                let mask = graph.typed_constant(u64::from(size.wrapping_neg()), Repr::Int32);
+                let op = Op::Int32Binary {
+                    op: BinaryOp::BitwiseAnd,
+                };
+                let limit = graph.add(op, &[count, mask], Some(Repr::Int32));
+                limits.insert(count, limit);
+                limit
+            }
+        };
+        graph.nodes[check.index()].inputs[1] = limit;
     }
-    for (node, start, end) in &exact {
-        ranges.assumptions_of(*node, &mut used, &mut visited, &mut pending);
-        for count in &exact_counts[*start..*end] {
-            ranges.assumptions_of(*count, &mut used, &mut visited, &mut pending);
+    if !limits.is_empty() {
+        for block in &mut graph.blocks {
+            for position in (0..block.body.len()).rev() {
+                if let Some(limit) = limits.get(&block.body[position]) {
+                    block.body.insert(position + 1, *limit);
+                }
+            }
         }
     }
-    let guards = ZoneVec::from_iter_in(
-        entering
-            .iter()
-            .filter(|(value, _)| used.contains(value.index()))
-            .map(|(value, range)| (*value, range.max + 1)),
-        work,
-    );
 
     let mut replacements = Replacements::new(graph, work);
     let mut removed = ZoneBitSet::new_in(graph.nodes.len(), work);

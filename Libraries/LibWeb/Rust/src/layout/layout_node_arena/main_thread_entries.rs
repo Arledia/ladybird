@@ -152,8 +152,7 @@ pub(crate) fn render_state_reinherit_display_contents_text(host: &DocumentHost, 
 /// Each `::first-letter` box whose element containing the letter took another style, and the content of each line that
 /// rules for `::first-line` apply to, takes its style again, which the layout nodes hear of once the host has its next
 /// job back.
-#[unsafe(no_mangle)]
-pub extern "C" fn render_state_refresh_line_and_letter_styles(host: &DocumentHost) {
+pub(crate) fn render_state_refresh_line_and_letter_styles(host: &DocumentHost) {
     if host.line_and_letter_styles_may_be_derived() {
         host.queue_change(crate::render_state::ArenaChange::RefreshLineAndLetterStyles);
     }
@@ -201,7 +200,7 @@ pub unsafe extern "C" fn render_state_tear_down_layout_tree(
         host.take_frame_in_with(read);
         if let Some(round) = host.take_flown_round() {
             // SAFETY: Guaranteed by the caller.
-            round.pay(&unsafe { main_thread(host) }, host, read);
+            round.pay(&mut unsafe { main_thread(host) }, host, read);
         }
         let root = read_arena(host, read, (), |arena, ()| arena.layout_root());
         if render_state_node_is_live(host, read, root) {

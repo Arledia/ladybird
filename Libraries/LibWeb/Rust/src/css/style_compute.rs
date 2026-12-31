@@ -663,8 +663,7 @@ pub(crate) fn style_reads_counter_style_environment(
 }
 
 /// Whether the color a value resolves to depends on where it applies: on the element's currentcolor or its color scheme.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_style_value_color_depends_on_context(data: &StyleValueData) -> bool {
+pub(crate) fn color_depends_on_context(data: &StyleValueData) -> bool {
     crate::css::style_value::value_depends_on_current_color(data)
         || crate::css::style_value::value_depends_on_color_scheme(data)
 }
@@ -842,11 +841,18 @@ fn compute_line_width_list(
 // https://drafts.csswg.org/css-backgrounds/#compute-a-border-width
 pub(crate) fn snap_a_length_as_a_border_width(device_pixels_per_css_pixel: f64, length: CssPixels) -> CssPixels {
     // 1. Assert: len is non-negative.
-    // NB: The caller guarantees this; negative widths are invalid at parse time.
+    // NB: Only outline-offset can be negative, whose magnitude snaps.
+    if length < CssPixels::default() {
+        return -snap_a_length_as_a_border_width(device_pixels_per_css_pixel, -length);
+    }
 
     // 2. If len is an integer number of device pixels, do nothing.
     let device_pixels = length.to_double() * device_pixels_per_css_pixel;
-    if device_pixels == device_pixels.trunc() {
+    // NB: A length that is already snapped can be a little off that integer, as layout units can't represent it exactly.
+    let nearest_integer = device_pixels.round();
+    if device_pixels == nearest_integer
+        || length == CssPixels::nearest_value_for(nearest_integer / device_pixels_per_css_pixel)
+    {
         return length;
     }
 
@@ -985,11 +991,9 @@ fn compute_font_feature_tag_value_list(value: &StyleValueData) -> StyleValueArc 
         _ => unreachable!("font feature settings must contain OpenType tagged values"),
     };
 
-    // Keep the last occurrence of each tag; later declarations take precedence.
-    let mut survivors: Vec<usize> = (0..values.len())
-        .filter(|&i| !((i + 1)..values.len()).any(|j| packed_tag(i) == packed_tag(j)))
-        .collect();
-    survivors.sort_unstable_by_key(|&index| packed_tag(index));
+    let mut survivors: Vec<usize> = (0..values.len()).collect();
+    survivors.sort_unstable_by_key(|&index| (packed_tag(index), std::cmp::Reverse(index)));
+    survivors.dedup_by_key(|index| packed_tag(*index));
     let values = survivors
         .into_iter()
         .map(|index| values[index].clone_retained())
@@ -1715,7 +1719,7 @@ impl<'a> ParentSnapshot<'a> {
             .and_then(|overlay| overlay.get(property_id))
             && overlay_wins(entry, self.is_important(property_id))
         {
-            return Some(entry.value_handle());
+            return Some(&entry.value);
         }
         if property_id != crate::css::property_metadata::property_id::COLOR {
             let value = self.longhands.effective_value(None, property_id);
@@ -2708,6 +2712,7 @@ pub(crate) unsafe fn drive_property_computation(
                     | prop::BORDER_LEFT_WIDTH
                     | prop::BORDER_RIGHT_WIDTH
                     | prop::BORDER_TOP_WIDTH
+                    | prop::OUTLINE_OFFSET
                     | prop::OUTLINE_WIDTH
                     | prop::COLUMN_RULE_WIDTH
                     | prop::ROW_RULE_WIDTH,
@@ -2726,6 +2731,7 @@ pub(crate) unsafe fn drive_property_computation(
                     | prop::BORDER_LEFT_WIDTH
                     | prop::BORDER_RIGHT_WIDTH
                     | prop::BORDER_TOP_WIDTH
+                    | prop::OUTLINE_OFFSET
                     | prop::OUTLINE_WIDTH
                     | prop::COLUMN_RULE_WIDTH
                     | prop::ROW_RULE_WIDTH,
@@ -6175,13 +6181,14 @@ fn finish_animation_sample(
     // https://drafts.csswg.org/css-values-4/#font-relative-lengths
     // NB: A registered custom property's keyframe value relative to a metric of the element's or the document
     //     element's first available font reads that font, as any other keyframe value does.
-    engine.want_first_available_font_loads_for(
+    engine.want_font_metric_loads_for(
         node,
         input.pseudo(),
         crate::css::animation::FontMetricReads {
             own: custom_value_reads.font_metrics,
             parent: false,
             root: custom_value_reads.root_font == RootFontReads::Metrics,
+            ideographic_advance: custom_value_reads.ideographic_advance,
         },
     );
     let (underlying_values, initial_values) = custom_properties.underlying_and_initial_values(registry);
@@ -6522,10 +6529,10 @@ pub use working_set::AnimationWorkingSet;
 pub extern "C" fn rust_style_record_longhand(
     record: &crate::css::style::pipeline::Record,
     property: u16,
-) -> *const c_void {
+) -> *const StyleValueData {
     crate::css::style::ViewLonghands::of_record(record)
         .handle(property)
-        .map_or(std::ptr::null(), |value| value.pointer().cast())
+        .map_or(std::ptr::null(), |value| value.pointer())
 }
 
 /// Whether the style records `first` and `second` compute `property` to the same value, without their animations.

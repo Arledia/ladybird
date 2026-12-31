@@ -29,6 +29,7 @@ use crate::layout::value::Value;
 use crate::runtime::array_iterator::ArrayIterator;
 use crate::runtime::byte_length::ByteLength;
 use crate::runtime::map_iterator::MapIterator;
+use crate::runtime::object::PropertyKind;
 use crate::runtime::set_iterator::SetIterator;
 use crate::runtime::string_iterator::StringIterator;
 use crate::runtime::typed_array::TypedArrayBase;
@@ -67,11 +68,7 @@ pub fn record_cache_value(vm: &Vm, cache: u16, value: Value) {
 pub fn record_cache_value_of_primitive(vm: &Vm, cache: u16, value: Value, lookup_cache: &PropertyLookupCache) {
     record_for_running_executable(vm, |feedback| {
         feedback.record_cache_value(u32::from(cache), value.0);
-        // NB: A lookup on the prototype itself may have made the entry. Only the entries of the prototypes of
-        //     primitives use this, so there is no need to find the right one.
-        for entry in lookup_cache.entries() {
-            entry.base_is_object.set(false);
-        }
+        lookup_cache.note_primitive();
     });
 }
 
@@ -136,7 +133,14 @@ fn record_iterator_kind_of(vm: &Vm, slot: u16, iterable: Value, iterator: Option
     record_for_running_executable(vm, |feedback| {
         let kind = match iterator {
             None => keyed_feedback_bits::FAST_ARRAY_MODE,
-            Some(iterator) if iterator.downcast::<ArrayIterator>().is_some() => keyed_feedback_bits::ARRAY_ITERATOR,
+            Some(iterator) if let Some(array_iterator) = iterator.downcast::<ArrayIterator>() => {
+                keyed_feedback_bits::ARRAY_ITERATOR
+                    | match array_iterator.iteration_kind {
+                        PropertyKind::Key => keyed_feedback_bits::ARRAY_KEYS,
+                        PropertyKind::KeyAndValue => keyed_feedback_bits::ARRAY_ENTRIES,
+                        PropertyKind::Value => 0,
+                    }
+            }
             Some(iterator) if iterator.downcast::<MapIterator>().is_some() => keyed_feedback_bits::MAP_ITERATOR,
             Some(iterator) if iterator.downcast::<SetIterator>().is_some() => keyed_feedback_bits::SET_ITERATOR,
             Some(iterator) if iterator.downcast::<StringIterator>().is_some() => keyed_feedback_bits::STRING_ITERATOR,
@@ -219,10 +223,10 @@ fn keyed_bits(vm: &Vm, keyed: KeyedSite<'_>, base: Value, property: Value) -> u3
             bits |= match object.indexed_storage_kind() {
                 IndexedStorageKind::Packed => keyed_feedback_bits::PACKED,
                 IndexedStorageKind::Holey => keyed_feedback_bits::HOLEY,
-                _ => keyed_feedback_bits::OTHER_ELEMENTS,
+                _ => return bits | keyed_feedback_bits::OTHER_ELEMENTS | keyed_feedback_bits::OUT_OF_BOUNDS,
             };
             // NB: Stores that fill holes or grow the storage, and loads of holes, are out of bounds.
-            if !object.has_stored_indexed_element(index) {
+            if !object.indexed_has(index) {
                 bits |= keyed_feedback_bits::OUT_OF_BOUNDS;
             }
         }

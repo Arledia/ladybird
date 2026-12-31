@@ -42,7 +42,6 @@ enum InputValue {
 pub use call_stub::generate_call_stub;
 pub use call_stub::generate_construct_stub;
 pub use entry::generate_entry_trampoline;
-pub use named_storage::generate_storage_growth_stub;
 mod array_iterators;
 mod arrays;
 mod atomics;
@@ -54,7 +53,6 @@ mod direct_getter;
 mod elements;
 mod environments;
 mod float64;
-mod named_storage;
 mod probes;
 mod property_iterator;
 pub(crate) mod sites;
@@ -390,11 +388,9 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     annotations: Option<ZoneVec<'a, (u32, CodeAnnotation)>>,
     /// The block being emitted.
     block: BlockId,
-    deferred_cache_probes: ZoneVec<'a, probes::DeferredCacheProbe>,
-    deferred_vm_cache_probes: ZoneVec<'a, probes::DeferredVmCacheProbe>,
+    deferred_property_tests: ZoneVec<'a, probes::DeferredPropertyTest>,
     deferred_direct_calls: ZoneVec<'a, call::DeferredDirectCall<'a>>,
     deferred_allocations: ZoneVec<'a, allocation::DeferredAllocation<'a>>,
-    deferred_storage_growths: ZoneVec<'a, named_storage::DeferredStorageGrowth>,
     deferred_equality_calls: ZoneVec<'a, (NodeId, Label, ComparisonUse)>,
     /// The `LoadElementsCapacity` nodes, with where they go without storage and where they go on.
     deferred_missing_elements: ZoneVec<'a, (NodeId, Label, Label)>,
@@ -404,6 +400,8 @@ struct Codegen<'a, 'c, M: PortableMacroAssembler> {
     absorbed_initializations: ZoneVec<'a, NodeId>,
     /// `InitializeNamed` nodes right after the allocation of their object, which still has its properties inline.
     inline_initializations: ZoneSet<'a, NodeId>,
+    /// Those of them, and the `InitializeElement` nodes, that need no write barrier.
+    fresh_initializations: ZoneSet<'a, NodeId>,
     /// The slots of the compiled function's frame that hold its arguments
     /// object, which the code never created, when the node being emitted
     /// (in the compiled function or an inlined callee) leaves the code after
@@ -574,16 +572,15 @@ pub fn generate<'a, M: PortableMacroAssembler>(
         exit_site_stubs: ZoneVec::new_in(work),
         annotations: snapshot.options.dump_asm.then(|| ZoneVec::new_in(work)),
         block: BlockId(0),
-        deferred_cache_probes: ZoneVec::new_in(work),
-        deferred_vm_cache_probes: ZoneVec::new_in(work),
+        deferred_property_tests: ZoneVec::new_in(work),
         deferred_direct_calls: ZoneVec::new_in(work),
         deferred_allocations: ZoneVec::new_in(work),
-        deferred_storage_growths: ZoneVec::new_in(work),
         deferred_equality_calls: ZoneVec::new_in(work),
         deferred_missing_elements: ZoneVec::new_in(work),
         deferred_large_conversions: ZoneVec::new_in(work),
         absorbed_initializations: ZoneVec::new_in(work),
         inline_initializations: ZoneSet::new_in(work),
+        fresh_initializations: ZoneSet::new_in(work),
         leave_arguments: ZoneVec::new_in(work),
         leave_stubs: ZoneVec::new_in(work),
         leave_frame: None,
@@ -1734,6 +1731,70 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
         self.block_labels[self.landing_blocks[block.index()].index()]
     }
 
+    fn emit_int32_switch(&mut self, node: NodeId, cases: &[i32], targets: &[BlockId]) {
+        let value = self.input(node, 0);
+        let (default, targets) = targets.split_last().expect("a switch has a default target");
+        self.emit_int32_cases(value, cases, targets, *default);
+        self.jump_to(*default);
+    }
+
+    /// Jumps to the one of `targets` for the one of `cases`, which are in ascending order, that `value` equals. Jumps
+    /// to `default` or falls through if it equals none.
+    fn emit_int32_cases(&mut self, value: Gpr, cases: &[i32], targets: &[BlockId], default: BlockId) {
+        /// Up to this many cases are compared with one after the other.
+        const MAX_COMPARED_CASES: usize = 4;
+
+        /// How many values a jump table may have for each case. A comparison and its branch take about 10 bytes, and a
+        /// table 4 bytes for each value and 25 for the code that uses it.
+        const MAX_VALUES_PER_CASE: i64 = 5;
+
+        /// Whether a jump table for `cases` is worth its size.
+        fn is_dense(cases: &[i32]) -> bool {
+            let [first, .., last] = cases else {
+                return false;
+            };
+            let range = i64::from(*last) - i64::from(*first) + 1;
+            cases.len() > MAX_COMPARED_CASES && range <= MAX_VALUES_PER_CASE * cases.len() as i64
+        }
+
+        if is_dense(cases) {
+            let first = cases[0];
+            let default = self.label(default);
+            let length = cases[cases.len() - 1].abs_diff(first) as usize + 1;
+            let mut labels = ZoneVec::from_elem_in(default, length, self.work);
+            for (case, target) in cases.iter().zip(targets) {
+                labels[case.abs_diff(first) as usize] = self.label(*target);
+            }
+            self.masm.jump_through_table(value, first, &labels, default);
+            return;
+        }
+        if cases.len() <= MAX_COMPARED_CASES {
+            for (case, target) in cases.iter().zip(targets) {
+                let label = self.label(*target);
+                self.masm.branch32_imm(Condition::Equal, value, *case, label);
+            }
+            return;
+        }
+        // NB: Cases without a wide gap between them are dense, so splitting at those gaps leaves tables where they can
+        //     be, and splitting at the one closest to the middle keeps the search short.
+        let middle = cases.len() / 2;
+        let split = (1..cases.len())
+            .filter(|index| i64::from(cases[*index]) - i64::from(cases[index - 1]) > MAX_VALUES_PER_CASE)
+            .min_by_key(|index| index.abs_diff(middle))
+            .expect("more cases than are compared, without a wide gap, are dense");
+        let upper = self.masm.new_label();
+        self.masm
+            .branch32_imm(Condition::GreaterThanOrEqual, value, cases[split], upper);
+        self.emit_int32_cases(value, &cases[..split], &targets[..split], default);
+        // NB: The code of a table does not fall through.
+        if !is_dense(&cases[..split]) {
+            let default = self.label(default);
+            self.masm.jump(default);
+        }
+        self.masm.bind(upper);
+        self.emit_int32_cases(value, &cases[split..], &targets[split..], default);
+    }
+
     fn emit_block(&mut self, block: BlockId) -> Result<(), CompileFailure> {
         self.block = block;
         self.annotate(CodeAnnotation::Block(block));
@@ -2084,6 +2145,11 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm
                     .branch32_imm(Condition::LessThan, self.input(node_id, 0), 0, exit);
             }
+            Op::CheckTypedArrayLength => {
+                let exit = self.exit_site(node_id);
+                self.masm
+                    .branch32_imm(Condition::LessThanOrEqual, self.input(node_id, 0), 0, exit);
+            }
             Op::LoadTypedArrayLength => self.emit_load_typed_array_length(node_id),
             Op::CheckTypedArrayStorage => {
                 let exit = self.exit_site(node_id);
@@ -2118,7 +2184,8 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                     }
                 }
             }
-            Op::CheckBounds => self.emit_check_bounds(node_id),
+            Op::CheckBounds => self.emit_check_bounds(node_id, Condition::AboveOrEqual, Condition::BelowOrEqual),
+            Op::CheckLoopLimit => self.emit_check_bounds(node_id, Condition::Above, Condition::Below),
             Op::CheckBothBounds => self.emit_check_both_bounds(node_id),
             Op::LoadElementAt { kind } => self.emit_load_element_at(node_id, *kind),
             Op::StoreElementAt { kind } => self.emit_store_element_at(node_id, *kind),
@@ -2268,6 +2335,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
                 self.masm.branch32_imm(Condition::Equal, input, *pc as i32, label);
                 self.jump_to(*if_false);
             }
+            Op::Int32Switch { cases, targets } => self.emit_int32_switch(node_id, cases, targets),
             Op::Return => {
                 debug_assert_eq!(self.input(node_id, 0), M::RETURN_GPRS[0]);
                 self.emit_return(JitStatus::Returned);
@@ -2437,11 +2505,10 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             Op::ProbeGlobalStore { cache } => self.emit_probe_global_store(node_id, *cache)?,
             Op::ProbePropertyStore {
                 executable,
-                pc,
                 cache,
                 property,
             } => {
-                self.emit_probe_property_store(node_id, *executable, *pc, *cache, *property)?;
+                self.emit_probe_property_store(node_id, *executable, *cache, *property)?;
             }
             Op::CallSlowPath {
                 opcode,
@@ -3197,7 +3264,7 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::Shape(_) => unreachable!("only refinements of shape switch cases test one shape"),
             BranchCondition::Float64(_) => unreachable!("float64 comparisons branch above"),
-            BranchCondition::ArrayIterator => self.emit_branch_on_array_iterator(input, target, invert),
+            BranchCondition::ArrayIterator(kind) => self.emit_branch_on_array_iterator(input, kind, target, invert),
             BranchCondition::Date => self.emit_branch_on_date(node, target, invert),
             BranchCondition::ProxyObject => {
                 self.emit_load_class(scratch, input);
@@ -3276,6 +3343,13 @@ impl<'a, M: PortableMacroAssembler> Codegen<'a, '_, M> {
             }
             BranchCondition::Int32Value => {
                 self.branch_on_tag(when(Condition::Equal), input, value::INT32_TAG, scratch, target);
+            }
+            BranchCondition::Int32Payload => {
+                // NB: As signed bits, int32s, booleans, null and undefined are above every other
+                //     JS value. Keep NaN a double, as a boxed double passing this test must be an
+                //     exact int32 (see Int32ToFloat64 in simplification).
+                self.masm
+                    .branch64_imm(when(Condition::GreaterThan), input, value::CANONICAL_NAN as i64, target);
             }
             BranchCondition::Int32OrBoolean => {
                 // NB: The int32 tag follows the boolean tag.

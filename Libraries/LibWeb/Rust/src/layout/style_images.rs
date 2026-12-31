@@ -11,39 +11,38 @@
 //! css::image_resources, list by list in the order of [`StyleImageList`], with an entry for each item of a list whether
 //! or not it names an image resource.
 
-use crate::dom::entry_node::EntryHost;
-use core::cell::{Cell, RefCell};
+use crate::dom::document::device_pixels_per_css_pixel_for_style;
+use crate::dom::entry_node::{EntryHost, LentNode};
+use crate::dom::node_ref::NodeRef;
+use crate::stage::MainThread;
+use core::cell::{OnceCell, RefCell};
 use core::ffi::c_void;
 use core::ptr::NonNull;
 
-use libgc_api::WeakImpl;
 use smallvec::{SmallVec, smallvec};
 
-use super::node_data::NodeSlotId;
+use super::node_data::{NodeKind, NodeSlotId};
+use super::update_layout::document_of;
 use crate::css::absolutize::number_from_value;
 use crate::css::computed_value_views::{ComputedValuesView, StyleRecordGroups};
 use crate::css::css_pixels::{CssPixelSize, CssPixels};
+use crate::css::style::reaction_application::{self, DisplayListInvalidation};
 use crate::css::style_value::{StyleValueData, image_set_select_option};
-use crate::dom::hooks::{self, ImageRequestStep, ImageStep};
+use crate::dom::bindings::OnMainThreadByContract;
 use crate::dom::node::NodeCell;
-use crate::dom::node_ref::NodeRef;
-use crate::html::image_provider::{
-    content_of_image_data, natural_size_of_image_data_at, single_pixel_color_of_image_data,
-};
+use crate::dom::weak_node::WeakNode;
+use crate::html::decoded_image::{DecodedImageDataRef, WeakDecodedImageData};
+use crate::html::image_hooks::{self, ImageClient, ImageUpdate};
 use crate::layout::replaced_sizing::{SizeWithAspectRatio, run_default_sizing_algorithm};
 use crate::layout::tree_update_marks::{FfiBoxMarks, render_state_mark_row_box};
 use crate::painting::host::{FfiLayerImageList, FfiNaturalSize};
+use crate::painting::image_content::ImageContent;
 use crate::painting::layer_image_paint_facts::{LayerImagePaintFacts, LayerImagePaintFactsEntry};
-use crate::painting::paint_changes::set_layer_image_paint_facts;
+use crate::painting::paint_changes::{queue_paint_facts_of_node, set_layer_image_paint_facts};
 use crate::painting::style_queries::{comma_items, handle_value, is_abstract_image};
 use crate::render_state::DocumentHost;
-use crate::stage::MainThread;
 
 crate::stage::main_thread_ffi_entries!();
-
-/// NB: These match CLIENT_DID_UPDATE and CLIENT_REPORT_TO_PAINT_TIMING in the bindings crate's css::image_resources.
-const CLIENT_DID_UPDATE: u8 = 1 << 0;
-const CLIENT_REPORT_TO_PAINT_TIMING: u8 = 1 << 1;
 
 /// The lists of the images a box's style asks for, in the order of the entries of its client set.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -75,16 +74,20 @@ struct StyleImage {
     kind: StyleImageKind,
     /// The image data of the image. NB: The request of the resource keeps the image data alive while the client set
     ///     is registered.
-    image_data: RefCell<Option<WeakImpl>>,
+    image_data: RefCell<Option<WeakDecodedImageData>>,
 }
 
 impl StyleImage {
-    fn image_data(&self) -> Option<NonNull<c_void>> {
-        self.image_data.borrow().as_ref().and_then(WeakImpl::cell)
+    fn image_data(&self) -> Option<DecodedImageDataRef> {
+        self.image_data.borrow().as_ref().and_then(WeakDecodedImageData::get)
+    }
+
+    fn set_image_data(&self, image_data: Option<DecodedImageDataRef>) {
+        self.image_data.replace(image_data.map(WeakDecodedImageData::new));
     }
 
     /// Whether the image paints anything: a gradient always does, and a url() image once it has image data.
-    fn is_paintable(&self, image_data: Option<NonNull<c_void>>) -> bool {
+    fn is_paintable(&self, image_data: Option<DecodedImageDataRef>) -> bool {
         match self.kind {
             StyleImageKind::ImageSet(None) => false,
             StyleImageKind::Gradient | StyleImageKind::ImageSet(Some((_, _, true))) => true,
@@ -93,9 +96,8 @@ impl StyleImage {
     }
 
     /// The natural size of the image data of the image, as the option of an image-set() it is, if any.
-    fn natural_size(&self, image_data: NonNull<c_void>) -> FfiNaturalSize {
-        // SAFETY: The image data is live, and the images are only used on the main thread.
-        unsafe { natural_size_of_image_data_at(image_data, resolution_of(self.kind)) }
+    fn natural_size(&self, image_data: DecodedImageDataRef) -> FfiNaturalSize {
+        image_data.natural_size_at(resolution_of(self.kind))
     }
 
     fn layer_image_paint_facts(&self) -> Option<LayerImagePaintFacts> {
@@ -106,8 +108,6 @@ impl StyleImage {
         if image_data.is_none() && matches!(self.kind, StyleImageKind::Url | StyleImageKind::ImageSet(None)) {
             return None;
         }
-        // SAFETY: The image data is null or live, and the images are only used on the main thread.
-        let content = unsafe { content_of_image_data(image_data) };
         Some(LayerImagePaintFacts {
             is_paintable: self.is_paintable(image_data),
             natural: image_data.map_or_else(SizeWithAspectRatio::default, |image_data| {
@@ -117,10 +117,8 @@ impl StyleImage {
                 StyleImageKind::ImageSet(Some((index, _, _))) => Some(index),
                 _ => None,
             },
-            content,
-            // SAFETY: The image data is live, and the images are only used on the main thread.
-            single_pixel_color: image_data
-                .and_then(|image_data| unsafe { single_pixel_color_of_image_data(image_data) }),
+            content: image_data.map_or(ImageContent::None, DecodedImageDataRef::content),
+            single_pixel_color: image_data.and_then(DecodedImageDataRef::single_pixel_color),
         })
     }
 }
@@ -131,16 +129,13 @@ pub(crate) struct StyleImages {
     host: NonNull<DocumentHost>,
     slot: NodeSlotId,
     /// The document of the box, which repaints as the images change.
-    document: WeakImpl,
+    document: WeakNode,
     images: SmallVec<[StyleImage; 1]>,
     /// https://w3c.github.io/paint-timing/#associated-background-image-requests
     /// NB: The element whose associated background image requests have the background images.
-    background_image_element: Option<WeakImpl>,
-    /// The document's CSS image resources, which hold the client set, or none for images that name no resource. The
-    /// document holds the resources, so the images only lose them when the document is collected, which collects the
-    /// client sets that are left along with the resources.
-    resources: Option<WeakImpl>,
-    client_set: Cell<u64>,
+    background_image_element: Option<WeakNode>,
+    /// The client set of the images, or none for images that name no resource.
+    client_set: OnceCell<ImageClientSet>,
 }
 
 impl StyleImages {
@@ -185,7 +180,7 @@ impl StyleImages {
     }
 
     /// The image data of the image of the layer `computed_index` of `list`, or none.
-    pub(crate) fn layer_image_data(&self, list: FfiLayerImageList, computed_index: u32) -> Option<NonNull<c_void>> {
+    pub(crate) fn layer_image_data(&self, list: FfiLayerImageList, computed_index: u32) -> Option<DecodedImageDataRef> {
         let list = match list {
             FfiLayerImageList::Background => StyleImageList::Background,
             FfiLayerImageList::Mask => StyleImageList::Mask,
@@ -196,46 +191,62 @@ impl StyleImages {
     }
 }
 
-impl Drop for StyleImages {
+/// A client set of the CSS image resources of a document.
+pub(super) struct ImageClientSet {
+    /// The document whose resources hold the set. They only go when the document is collected, which collects the
+    /// client sets that are left along with them.
+    document: WeakNode,
+    id: u64,
+}
+
+impl ImageClientSet {
+    /// See [`CreateImageClientSet`](image_hooks::CreateImageClientSet).
+    ///
+    /// # Safety
+    ///
+    /// `client` must stay where it is until the set is dropped.
+    pub(super) unsafe fn new(
+        main_thread: &mut MainThread<'_>,
+        document: &NodeCell,
+        client: &(dyn ImageClient + 'static),
+        previous: Option<&Self>,
+        images: &[Option<&StyleValueData>],
+        paint_timing_count: usize,
+        image_data: &mut [Option<DecodedImageDataRef>],
+    ) -> Self {
+        let create = image_hooks::hooks(main_thread).create_image_client_set;
+        let previous = previous.map(|previous| previous.id);
+        Self {
+            document: WeakNode::of_cell(document),
+            // SAFETY: Guaranteed by the caller.
+            id: unsafe {
+                create(
+                    document,
+                    client.into(),
+                    previous,
+                    images,
+                    paint_timing_count,
+                    image_data,
+                )
+            },
+        }
+    }
+}
+
+impl Drop for ImageClientSet {
     fn drop(&mut self) {
-        // SAFETY: The images are only used on the main thread.
-        let mut main_thread = unsafe { main_thread(self.host()) };
-        drop_image_client_set(&mut main_thread, self.resources.as_ref(), self.client_set.get());
+        // SAFETY: Client sets are only used on the main thread.
+        let mut main_thread = MainThread::of(unsafe { OnMainThreadByContract::new() });
+        if let Some(document) = self.document.get() {
+            (image_hooks::hooks(&mut main_thread).drop_image_client_set)(document.cell(), self.id);
+        }
     }
-}
-
-/// Drops the client set `client_set` of the CSS image resources `resources`, unless they are gone, which collects the
-/// client sets that are left along with them.
-pub(super) fn drop_image_client_set(main_thread: &mut MainThread<'_>, resources: Option<&WeakImpl>, client_set: u64) {
-    if let Some(resources) = resources.and_then(WeakImpl::cell) {
-        // SAFETY: The resources are live.
-        unsafe { hooks::drop_image_client_set(main_thread, resources, client_set) };
-    }
-}
-
-/// A weak reference to the decoded image data `image_data`, which a client set hands, or none.
-pub(super) fn weak_image_data(image_data: *mut c_void) -> Option<WeakImpl> {
-    // SAFETY: The client set hands live image data, on the main thread.
-    NonNull::new(image_data).map(|image_data| unsafe { WeakImpl::for_cell(image_data) })
-}
-
-/// A weak reference to the live node `node`.
-pub(super) fn weak_node(node: &NodeCell) -> WeakImpl {
-    // SAFETY: A node is a live GC cell for as long as it is borrowed.
-    unsafe { WeakImpl::for_cell(NonNull::from(node).cast()) }
-}
-
-/// The node that `node`, a weak reference to a node, refers to, unless it is gone.
-pub(super) fn node_of(node: &WeakImpl, main_thread: &MainThread<'_>) -> Option<NodeRef> {
-    // SAFETY: A weak reference to a node that is not gone names a live node, which is read on the main thread.
-    node.cell()
-        .map(|cell| unsafe { NodeRef::from_cell(cell.cast::<NodeCell>().as_ref(), main_thread) })
 }
 
 /// Records the display list of the document `document`, a weak reference to it, again, unless it is gone.
-pub(super) fn request_document_repaint(main_thread: &mut MainThread<'_>, document: &WeakImpl) {
-    if let Some(document) = node_of(document, main_thread) {
-        hooks::image_step(main_thread, document, ImageStep::RequestDocumentRepaint, 0, None);
+pub(super) fn request_document_repaint(main_thread: &mut MainThread<'_>, document: &WeakNode) {
+    if let Some(document) = document.get() {
+        reaction_application::request_document_repaint(main_thread, document, DisplayListInvalidation::PaintCommands);
     }
 }
 
@@ -244,22 +255,22 @@ pub(super) fn request_document_repaint(main_thread: &mut MainThread<'_>, documen
 fn classify(
     value: &StyleValueData,
     device_pixels_per_css_pixel: f64,
-) -> Option<(StyleImageKind, *const StyleValueData)> {
+) -> Option<(StyleImageKind, Option<&StyleValueData>)> {
     if !is_abstract_image(value) {
         return None;
     }
     match value {
-        StyleValueData::Image(_) => Some((StyleImageKind::Url, value)),
+        StyleValueData::Image(_) => Some((StyleImageKind::Url, Some(value))),
         StyleValueData::ImageSet(payload) => {
             let Some((option_index, resolution)) = image_set_select_option(payload, device_pixels_per_css_pixel) else {
-                return Some((StyleImageKind::ImageSet(None), core::ptr::null()));
+                return Some((StyleImageKind::ImageSet(None), None));
             };
             let selected = payload.options.as_slice()[option_index as usize].values()[0].data();
             let is_url = matches!(selected, StyleValueData::Image(_));
             let kind = StyleImageKind::ImageSet(Some((option_index, resolution, !is_url)));
-            Some((kind, if is_url { selected } else { core::ptr::null() }))
+            Some((kind, is_url.then_some(selected)))
         }
-        _ => Some((StyleImageKind::Gradient, core::ptr::null())),
+        _ => Some((StyleImageKind::Gradient, None)),
     }
 }
 
@@ -269,9 +280,8 @@ fn classify(
 pub(super) fn resolution_and_resource(
     image: &StyleValueData,
     device_pixels_per_css_pixel: f64,
-) -> (f64, *const StyleValueData) {
-    classify(image, device_pixels_per_css_pixel)
-        .map_or((0.0, core::ptr::null()), |(kind, url)| (resolution_of(kind), url))
+) -> (f64, Option<&StyleValueData>) {
+    classify(image, device_pixels_per_css_pixel).map_or((0.0, None), |(kind, url)| (resolution_of(kind), url))
 }
 
 /// The resolution of the image data of an image of kind `kind`, see [`resolution_and_resource`].
@@ -282,90 +292,102 @@ fn resolution_of(kind: StyleImageKind) -> f64 {
     }
 }
 
-/// Hears of a change of the image data of the entry `entry` of the client set of `owner`, a StyleImages.
-/// https://w3c.github.io/paint-timing/#sec-modifications-CSS
-unsafe extern "C" fn style_image_did_update(
-    owner: *mut c_void,
-    entry: u32,
-    image_data: *mut c_void,
-    url: *const u8,
-    url_length: usize,
-    flags: u8,
-) {
-    // SAFETY: The client set names the images that own it, which drop it before they go.
-    let images = unsafe { &*owner.cast::<StyleImages>() };
-    *images.images[entry as usize].image_data.borrow_mut() = weak_image_data(image_data);
-    let host = images.host();
-    // SAFETY: The client set calls the handler on the main thread.
-    let mut main_thread = unsafe { main_thread(host) };
-    if flags & CLIENT_DID_UPDATE != 0 {
-        images.push_layer_image_paint_facts();
-        let marks = FfiBoxMarks {
-            repaint: true,
-            ..FfiBoxMarks::default()
-        };
-        render_state_mark_row_box(host, images.slot, marks);
-        request_document_repaint(&mut main_thread, &images.document);
-    }
+impl ImageClient for StyleImages {
+    /// https://w3c.github.io/paint-timing/#sec-modifications-CSS
+    fn image_did_update(&self, update: ImageUpdate<'_>) {
+        self.images[update.entry].set_image_data(update.image_data);
+        let host = self.host();
+        // SAFETY: The client set calls its client on the main thread.
+        let mut main_thread = unsafe { main_thread(host) };
+        if update.did_update {
+            self.push_layer_image_paint_facts();
+            let marks = FfiBoxMarks {
+                repaint: true,
+                ..FfiBoxMarks::default()
+            };
+            render_state_mark_row_box(host, self.slot, marks);
+            request_document_repaint(&mut main_thread, &self.document);
+        }
 
-    // Whenever an image request in an Element element's associated background image requests becomes completely
-    // available, run the algorithm to process an image that finished loading with element and image request as
-    // inputs.
-    if flags & CLIENT_REPORT_TO_PAINT_TIMING != 0
-        && let Some(element) = images
-            .background_image_element
-            .as_ref()
-            .and_then(|element| node_of(element, &main_thread))
-    {
-        // SAFETY: The client set lends the URL for the call, as UTF-8.
-        let url = unsafe { core::str::from_utf8_unchecked(ak::slice_from_raw_parts(url, url_length)) };
-        let url = ak::Utf16String::from_utf8(url);
-        hooks::image_request_step(
-            &mut main_thread,
-            element,
-            ImageRequestStep::ProcessAnImageThatFinishedLoading,
-            image_data,
-            url.raw_identity(),
-            0.0,
-            None,
-        );
+        // Whenever an image request in an Element element's associated background image requests becomes completely
+        // available, run the algorithm to process an image that finished loading with element and image request as
+        // inputs.
+        if let Some(url) = update.url_for_paint_timing
+            && let Some(element) = self.background_image_element.as_ref().and_then(WeakNode::get)
+        {
+            (image_hooks::hooks(&mut main_thread).process_an_image_that_finished_loading)(
+                element.cell(),
+                ak::Utf16String::from_utf8(url),
+                update.image_data,
+            );
+        }
     }
 }
 
-/// Gives the box `slot` the images its style `style` asks for, or none where it is null, as the style holds no image:
-/// the resources of the CSS image resources `resources` of the document `document` that they name, of the option of an
-/// image-set() that a device with `device_pixels_per_css_pixel` device pixels per CSS pixel shows. Paint timing hears
-/// of the background images once they are available, as the associated background image requests of
-/// `background_image_element`, if any.
+/// [`attach_style_resources`] for C++.
 ///
 /// # Safety
 ///
-/// `host` must be a live document host, on its document's thread, `document` its live document, `resources` the live
-/// CSS image resources of the document, and `style` null or the live style of the box.
+/// `style` must be null or the live style of the box.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn layout_attach_style_images(
+pub unsafe extern "C" fn layout_attach_style_resources(
     host: EntryHost<'_>,
     slot: NodeSlotId,
+    kind: NodeKind,
     style: Option<&StyleRecordGroups>,
-    document: &NodeCell,
-    resources: NonNull<c_void>,
-    device_pixels_per_css_pixel: f64,
-    background_image_element: Option<&NodeCell>,
+    node: Option<&LentNode>,
+    generator: Option<&LentNode>,
 ) {
     let (mut main_thread, host) = host.enter();
+    let style = style.map(ComputedValuesView::of_record_groups);
+    let node = node.map(|node| node.hold(&main_thread));
+    let generator = generator.map(|generator| generator.hold(&main_thread));
+    attach_style_resources(&mut main_thread, host, slot, kind, style, node, generator);
+}
+
+/// Attaches the image resources that `style`, the style of the box `slot` of `kind`, asks for, and has the box paint
+/// what `node`, the node it stands for, if any, shows. `generator` is the element that generated the box, if one did.
+pub(crate) fn attach_style_resources(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    kind: NodeKind,
+    style: Option<ComputedValuesView<'_>>,
+    node: Option<NodeRef>,
+    generator: Option<NodeRef>,
+) {
+    let style = style.filter(|style| style.holds_image_values());
+    let background_image_element = node.filter(|node| node.is_element()).or(generator);
+    attach_style_images(main_thread, host, slot, style, background_image_element);
+    queue_paint_facts_of_node(main_thread, host, slot, kind, node);
+}
+
+/// Gives the box `slot` the images its style `style` asks for, or none where there is no style, as the style holds no
+/// image: the CSS image resources that they name, of the option of an image-set() that the page of the document shows.
+/// Paint timing hears of the background images once they are available, as the associated background image requests of
+/// `background_image_element`, if any.
+fn attach_style_images(
+    main_thread: &mut MainThread<'_>,
+    host: &DocumentHost,
+    slot: NodeSlotId,
+    style: Option<ComputedValuesView<'_>>,
+    background_image_element: Option<NodeRef>,
+) {
     let host_tables = host.host_tables();
-    let Some(style) = style.map(ComputedValuesView::of_record_groups) else {
+    let Some(style) = style else {
         host_tables.drop_style_images(slot);
         set_layer_image_paint_facts(host, slot, Vec::new());
         return;
     };
+    let document = document_of(host);
+    let device_pixels_per_css_pixel = device_pixels_per_css_pixel_for_style(document);
 
     // Keep only actual images in the client set. An image after a 'none'
     // layer still has its original index in the computed list.
     const INLINE_IMAGES: usize = 8;
     let mut images = SmallVec::new();
     let mut urls = SmallVec::<[_; INLINE_IMAGES]>::new();
-    let mut add_image = |list, index: usize, value: &StyleValueData| {
+    let mut add_image = |list, index: usize, value| {
         let Some((kind, url)) = classify(value, device_pixels_per_css_pixel) else {
             return;
         };
@@ -407,27 +429,18 @@ pub unsafe extern "C" fn layout_attach_style_images(
     }
     // TODO: Observe other <image> accepting properties once we support them.
 
-    let document = weak_node(document);
-    let background_image_element = background_image_element.map(weak_node);
+    let background_image_element = background_image_element.map(WeakNode::new);
     // OPTIMIZATION: A style whose images name no image resources, as gradients do not, needs no client set.
-    let names_resources = urls.iter().any(|url| !url.is_null());
+    let names_resources = urls.iter().any(Option::is_some);
     let style_images = Box::new(StyleImages {
         host: NonNull::from(host),
         slot,
-        document,
+        document: WeakNode::new(document),
         images,
         background_image_element,
-        // SAFETY: Guaranteed by the caller.
-        resources: names_resources.then(|| unsafe { WeakImpl::for_cell(resources) }),
-        client_set: Cell::new(0),
+        client_set: OnceCell::new(),
     });
     if names_resources {
-        // NB: A background image the old images told paint timing of is not told of again.
-        let previous = host_tables
-            .style_images
-            .borrow()
-            .get(&slot)
-            .map_or(0, |previous| previous.client_set.get());
         let paint_timing_count = if style_images.background_image_element.is_some() {
             style_images
                 .images
@@ -437,26 +450,25 @@ pub unsafe extern "C" fn layout_attach_style_images(
         } else {
             0
         };
-        let mut image_data: SmallVec<[_; INLINE_IMAGES]> = smallvec![core::ptr::null_mut(); urls.len()];
-        let owner = NonNull::from(&*style_images).cast();
-        // SAFETY: Guaranteed by the caller. The images drop the client set before they go, and the host tables keep them
-        //         where they are.
+        let mut image_data: SmallVec<[_; INLINE_IMAGES]> = smallvec![None; urls.len()];
+        let previous = host_tables.style_images.borrow();
+        // NB: A background image the old images told paint timing of is not told of again.
+        let previous = previous.get(&slot).and_then(|previous| previous.client_set.get());
+        // SAFETY: The images drop the client set as they go, and the host tables keep them where they are.
         let client_set = unsafe {
-            hooks::create_image_client_set(
-                &mut main_thread,
-                resources,
-                owner,
-                style_image_did_update,
+            ImageClientSet::new(
+                main_thread,
+                document.cell(),
+                &*style_images,
                 previous,
                 &urls,
                 paint_timing_count,
                 &mut image_data,
             )
         };
-        style_images.client_set.set(client_set);
+        let _ = style_images.client_set.set(client_set);
         for (image, image_data) in style_images.images.iter().zip(image_data) {
-            // SAFETY: The client set hands live image data, on the main thread.
-            *image.image_data.borrow_mut() = weak_image_data(image_data);
+            image.set_image_data(image_data);
         }
     }
     style_images.push_layer_image_paint_facts();
@@ -552,7 +564,7 @@ pub unsafe extern "C" fn layout_style_cursor_image(
         })
     });
     FfiStyleCursorImage {
-        image_data: image_data.map_or(core::ptr::null_mut(), NonNull::as_ptr),
+        image_data: image_data.map_or(core::ptr::null_mut(), |image_data| image_data.cell().as_ptr()),
         is_paintable,
         width: size.width.to_double().round() as i32,
         height: size.height.to_double().round() as i32,

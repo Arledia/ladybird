@@ -22,7 +22,7 @@ use ak::Utf16String;
 use libgc_api::capi::GCVisitor;
 use libgc_api::{ForeignCellRoot, Trace, WeakImpl};
 use liburl_rust::{
-    BasicParseOptions, FfiOrigin, RustUrl, Url, basic_parse,
+    FfiOrigin, RustUrl, Url,
     origin::{OpaqueOriginKind, Origin},
     url::ExcludeFragment,
 };
@@ -32,21 +32,22 @@ use libwebcommon_rust::html::url_length::is_url_too_long_to_navigate_to;
 
 use super::browsing_context::{BrowsingContextRef, RawNullableBrowsingContextRef};
 use super::document_lifecycle::{
-    DocumentLifecycleQuery, abort_a_document_and_its_descendants, query, root_document, rooted_document,
-    steps_to_fire_beforeunload,
+    abort_a_document_and_its_descendants, root_node, rooted_node, steps_to_fire_beforeunload,
 };
 use super::event_loop::task::{TaskSource, queue_a_global_task};
 use super::iframe::stop_lazy_loading;
 use super::lazy_loading_element::will_lazy_load_element;
-use super::navigable_container::{node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
+use super::navigable_container::{about_blank, node_navigable, url_matches_about_blank, url_matches_about_srcdoc};
+use super::navigation_hooks;
 use super::session_history_entry::{SessionHistoryEntry, SessionHistoryEntryField};
 use super::web_view_hints::WebViewHints;
+use super::window_hooks;
 use super::window_proxy::WindowProxyCore;
 use crate::crypto::crypto::generate_random_uuid;
 use crate::dom::bindings::main_thread_and_node as main_thread_and_node_of_call;
 use crate::dom::document::{inclusive_ancestor_navigables, inclusive_descendant_navigables, is_fully_active};
 use crate::dom::document_load_event_delayer::{DocumentLoadEventDelayer, anything_is_delaying_the_load_event};
-use crate::dom::hooks;
+use crate::dom::event_target::EventTargetRef;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DocumentLifecycleFlag, DocumentLoadingFlag, DocumentMember, NodeMember};
@@ -137,6 +138,7 @@ unsafe extern "C" {
     fn web_html_remote_navigable_active_document_sandboxing_flag_set(navigable: RawNavigableRef) -> SandboxingFlagSet;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_has_cross_site_ancestor(navigable: RawNavigableRef) -> bool;
+    fn web_html_remote_navigable_active_window_has_sticky_activation(navigable: RawNavigableRef) -> bool;
     /// `navigable` must be an HTML::RemoteNavigable.
     fn web_html_remote_navigable_active_document_is_fully_active(navigable: RawNavigableRef) -> bool;
     /// The one permitted sandboxed navigator of the active browsing context of `navigable`, which must be an
@@ -668,6 +670,12 @@ impl NavigableRef {
         }
     }
 
+    /// Whether the active window of the navigable, which another process hosts, has sticky activation.
+    pub fn remote_active_window_has_sticky_activation(self) -> bool {
+        // SAFETY: The navigable is live, and another process hosts it.
+        unsafe { web_html_remote_navigable_active_window_has_sticky_activation(self) }
+    }
+
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#script-settings-for-window-objects:concept-settings-object-has-cross-site-ancestor
     // NB: Run with the navigable as window's navigable, which is null while a navigation that reuses the Window of an
     //     initial about:blank populates its next document, and once the navigable is destroyed.
@@ -882,6 +890,14 @@ impl LocalNavigableRef {
         unsafe { WindowProxyCore::of(window_proxy) }.window()
     }
 
+    /// The active window, as the event target that it is.
+    fn active_window_target(self, main_thread: &MainThread<'_>) -> Option<EventTargetRef> {
+        self.active_window().map(|window| {
+            // SAFETY: The window is live, and its cell starts where its EventTarget does.
+            EventTargetRef::from_cell(unsafe { window.cast().as_ref() }, main_thread)
+        })
+    }
+
     fn request_a_new_web_view(
         self,
         name: &Utf16String,
@@ -955,8 +971,9 @@ impl LocalNavigableRef {
         if chosen.is_none() {
             // --> If currentNavigable's active window does not have transient activation and the user agent has been
             //     configured to not show popups (i.e., the user agent has a "popup blocker" enabled)
-            if let Some(active_window) = self.active_window()
-                && !hooks::has_transient_activation(main_thread, active_window)
+            if self
+                .active_window_target(main_thread)
+                .is_some_and(|window| !(window_hooks::hooks(main_thread).has_transient_activation)(window.cell()))
                 // SAFETY: The navigable is live.
                 && unsafe { web_html_local_navigable_should_block_pop_ups(self) }
             {
@@ -977,8 +994,10 @@ impl LocalNavigableRef {
             }) = self.request_a_new_web_view(name, no_opener, activate_tab, hints)
             {
                 // 1. Consume user activation of currentNavigable's active window.
-                let active_window = self.active_window().expect("the navigable has an active window");
-                hooks::consume_user_activation(main_thread, active_window);
+                let active_window = self
+                    .active_window_target(main_thread)
+                    .expect("the navigable has an active window");
+                (window_hooks::hooks(main_thread).consume_user_activation)(active_window.cell());
 
                 // 2. Set windowType to "new and unrestricted".
                 // NB: The Hub process runs steps 2 to 4, as it creates the traversable with or without an opener, and
@@ -1430,7 +1449,7 @@ impl LocalNavigableRef {
             }
             // NB: Firing beforeunload only shows an unload prompt where the document's relevant global object has sticky
             //     activation and its active sandboxing flag set does not have its sandboxed modals flag set.
-            if query(main_thread, document, DocumentLifecycleQuery::WindowHasStickyActivation)
+            if window_hooks::has_sticky_activation(main_thread, document)
                 && !document
                     .document_core()
                     .active_sandboxing_flag_set()
@@ -1438,11 +1457,11 @@ impl LocalNavigableRef {
             {
                 return false;
             }
-            documents_to_fire_beforeunload.push(root_document(document));
+            documents_to_fire_beforeunload.push(root_node(document));
         }
 
         for document in &documents_to_fire_beforeunload {
-            let document = rooted_document(document);
+            let document = rooted_node(document);
             // NB: An earlier document's beforeunload handler may have removed this one.
             if document
                 .document_core()
@@ -1472,7 +1491,7 @@ impl LocalNavigableRef {
     /// Can run script.
     /// https://html.spec.whatwg.org/multipage/nav-history-apis.html#inform-the-navigation-api-about-aborting-navigation
     pub(super) fn inform_the_navigation_api_about_aborting_navigation(self, main_thread: &mut MainThread<'_>) {
-        hooks::inform_the_navigation_api_about_aborting_navigation(main_thread, self);
+        (navigation_hooks::hooks(main_thread).inform_the_navigation_api_about_aborting_navigation)(self);
     }
 
     /// Can run script.
@@ -1700,8 +1719,7 @@ pub(crate) fn navigate(
     let mut initiator_origin_snapshot = Origin::new_opaque(OpaqueOriginKind::Standard);
 
     // 4. Let initiatorBaseURLSnapshot be about:blank.
-    let mut initiator_base_url_snapshot =
-        basic_parse("about:blank", BasicParseOptions::new()).expect("about:blank is a valid URL");
+    let mut initiator_base_url_snapshot = about_blank();
 
     match source_document {
         // 5. If sourceDocument is null:

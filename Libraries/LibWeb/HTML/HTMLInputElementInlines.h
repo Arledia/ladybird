@@ -55,14 +55,9 @@ inline InputTypeState input_type_state(HTMLInputElement const& input)
     return static_cast<InputTypeState>(input.class_state());
 }
 
-// Returns the keyword of the state of the type attribute.
-Utf16FlyString input_type_keyword(HTMLInputElement const&);
-
 // Returns whether the INPUT_FACT_* `fact` holds for the input element in the state of its type attribute.
 // https://html.spec.whatwg.org/multipage/input.html#do-not-apply
-WEB_API bool input_has_type_fact(HTMLInputElement const&, u32 fact);
-
-WEB_API void input_set_slider_value_from_user(HTMLInputElement&, double);
+bool input_has_type_fact(HTMLInputElement const&, u32 fact);
 
 enum class MultipleHandling {
     Replace,
@@ -71,7 +66,6 @@ enum class MultipleHandling {
 WEB_API void input_did_select_files(HTMLInputElement&, Span<SelectedFile>, MultipleHandling = MultipleHandling::Replace);
 
 // NB: libweb_rust calls these, see Rust/src/dom/hooks.rs.
-bool run_input_step(HTMLInputElement&, DOM::RustFFI::InputStep, bool flag, DOM::Node* other);
 void format_date_time_parts(u8 pattern, double const* epoch_milliseconds, size_t sample_count, void* context, void (*on_part)(void*, size_t, DOM::RustFFI::DateTimePartKind, size_t));
 
 }

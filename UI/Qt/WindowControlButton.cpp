@@ -11,6 +11,7 @@
 #include <UI/Qt/WindowControlButton.h>
 
 #include <AK/Assertions.h>
+#include <AK/TypeCasts.h>
 #include <AK/Vector.h>
 
 #include <QBoxLayout>
@@ -104,11 +105,25 @@ WindowControlButton::WindowControlButton(ControlButton type, QString const& tool
     setObjectName(object_name_for_type(type));
     setToolTip(tool_tip);
     setIconSize(icon_size);
-    setFixedSize(button_size);
+    set_button_size(button_size);
+    // QToolButton requests the active icon on hover only for auto-raise buttons.
+    setAutoRaise(true);
     setFocusPolicy(Qt::NoFocus);
     // NB: The window follows the pointer across a button to show its resize cursor over the edge of the window.
     setMouseTracking(true);
     setProperty(pressed_outside_property, false);
+}
+
+void WindowControlButton::set_button_size(QSize size)
+{
+    setFixedSize(m_is_round ? QSize(ROUND_BUTTON_SIZE + ROUND_BUTTON_LEADING_GAP, size.height()) : size);
+}
+
+// A style sheet's minimum size replaces the minimum of a fixed size, and a layout would then shrink the button to fit
+// its icon. The maximum stays as it was set.
+QSize WindowControlButton::sizeHint() const
+{
+    return maximumSize();
 }
 
 void WindowControlButton::set_round(bool is_round)
@@ -121,7 +136,10 @@ void WindowControlButton::set_round(bool is_round)
 
 void WindowControlButton::paintEvent(QPaintEvent* event)
 {
+    auto const& chrome = Theme::chrome(*this);
     if (!m_is_round) {
+        if (chrome.header_button_background.isValid())
+            QPainter(this).fillRect(rect(), chrome.header_button_background);
         QToolButton::paintEvent(event);
         return;
     }
@@ -129,7 +147,6 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
     QPainter painter(this);
     painter.setRenderHint(QPainter::Antialiasing, true);
     QRectF circle { static_cast<qreal>(width() - ROUND_BUTTON_SIZE), (height() - ROUND_BUTTON_SIZE) / 2.0, ROUND_BUTTON_SIZE, ROUND_BUTTON_SIZE };
-    auto const& chrome = Theme::chrome(*this);
     auto is_hovered = isDown() || underMouse();
     auto is_close_hovered = m_type == ControlButton::Close && is_hovered;
     painter.setPen(Qt::NoPen);
@@ -143,6 +160,8 @@ void WindowControlButton::paintEvent(QPaintEvent* event)
 
     auto inactive = ChromeStyle::window_activity(*this) == ChromeStyle::WindowActivity::Inactive;
     auto glyph_color = inactive ? chrome.muted : chrome.icon;
+    if (chrome.toolbar_text.isValid())
+        glyph_color = chrome.text; // The round button uses the address field's background.
     if (is_close_hovered)
         glyph_color = ChromeStyle::chrome_destructive_text();
 
@@ -430,6 +449,15 @@ void set_window_control_button_order(QWidget& container, bool on_left)
     auto* layout = static_cast<QBoxLayout*>(container.layout());
     layout->setDirection(on_left != window_controls_on_left() ? QBoxLayout::RightToLeft : QBoxLayout::LeftToRight);
     layout->activate();
+}
+
+void set_window_control_button_size(QWidget& container, QSize size)
+{
+    for (auto* child : container.children()) {
+        if (auto* button = as_if<WindowControlButton>(child))
+            button->set_button_size(size);
+    }
+    container.layout()->activate();
 }
 
 WindowControlButtons create_window_control_buttons(QWidget& parent, char const* object_name, QSize icon_size, QSize button_size)

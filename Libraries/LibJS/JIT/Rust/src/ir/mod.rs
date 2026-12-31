@@ -27,6 +27,7 @@ pub use libjs_abi::locations::Locations;
 pub use dump::dump;
 pub use dump::node_text;
 pub use libjs_abi::Builtin;
+pub use libjs_abi::PropertyKind;
 pub use libjs_abi::SuspendKind;
 
 use ak::Zone;
@@ -175,8 +176,8 @@ pub enum BranchCondition {
     /// inheriting no elements from there.
     HoleFillableArray,
     /// The input is the `Repr::Pointer` of an object: is it an array
-    /// iterator over values, like `%Array.prototype.values%` makes?
-    ArrayIterator,
+    /// iterator of the given kind?
+    ArrayIterator(PropertyKind),
     /// The input is the `Repr::Pointer` of an object: is it a Proxy exotic
     /// object?
     ProxyObject,
@@ -218,6 +219,9 @@ pub enum BranchCondition {
     /// The input is a tagged value: is it an int32 or a boolean, whose low
     /// 32 bits are its ToInt32 either way?
     Int32OrBoolean,
+    /// Is the tagged input an int32, a boolean, null or undefined?
+    /// Their low 32 bits give their ToInt32.
+    Int32Payload,
     /// The input is a tagged value: is it a double, a number that is no
     /// int32?
     Double,
@@ -447,6 +451,15 @@ impl BinaryOp {
     }
 }
 
+/// A branch on an int32 comparison before branch fusion.
+pub struct Int32Branch {
+    pub comparison: Comparison,
+    pub lhs: NodeId,
+    pub rhs: NodeId,
+    pub if_true: BlockId,
+    pub if_false: BlockId,
+}
+
 /// A comparison of two operands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Comparison {
@@ -577,7 +590,8 @@ define_ops! {
     ///
     /// Refinements: a check that exits unless its input 0 passes it (`CheckObject`, `CheckObjectOrNull`,
     /// `CheckShape`, `CheckValue`, `CheckClosure`, `CheckAccessorFunction`,
-    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`, `CheckNonNegativeInt32`, `CheckUint32IsInt32`,
+    /// `CheckElements`, `CheckTypedArray`, `CheckArray`, `CheckDate`, `CheckNonNegativeInt32`,
+    /// `CheckTypedArrayLength`, `CheckUint32IsInt32`,
     /// `CheckIdentityComparable`, `CheckAppendableArray`, `CheckBounds`,
     /// `CheckTypedArrayStorage`, `CheckNotHole`, `CheckInitialized`,
     /// `CheckPropertyAbsenceCacheable`), and a
@@ -672,7 +686,7 @@ define_ops! {
         CallIntrinsic {
             intrinsic: Intrinsic,
         },
-        /// Splices a plain packed array through the runtime, or returns the
+        /// Splices a plain dense array through the runtime, or returns the
         /// empty value without observable effects. Inputs: the tagged receiver,
         /// int32 start and delete count, and the tagged values to insert.
         /// The output is the array of the removed elements, or undefined
@@ -880,6 +894,9 @@ define_ops! {
         /// The `Repr::Int32` input 0, checked to be nonnegative. Exits with
         /// `ExitKind::Overflow` for unsigned counts above i32::MAX.
         CheckNonNegativeInt32,
+        /// The cached typed array length, checked to be positive as an int32.
+        /// A zero may also mean the getter has to compute the length.
+        CheckTypedArrayLength,
         /// The `Repr::Int32` input 0, the bits of a uint32, checked to be an
         /// int32 too. Exits with `ExitKind::NotInt32`: this is what a
         /// `CheckFloat64Int32` of the double of the uint32 checks.
@@ -938,6 +955,8 @@ define_ops! {
         /// `Repr::Int32` count input 1 (as an unsigned number) from here on.
         /// Exits with `ExitKind::OutOfBounds` where it is not.
         CheckBounds,
+        /// Exits unless the unsigned limit (input 0) is at most the unsigned count (input 1).
+        CheckLoopLimit,
         /// Like `CheckBounds`, with two counts, the `Repr::Int32` inputs 1 and
         /// 2, which the index must both be below.
         CheckBothBounds,
@@ -1264,6 +1283,14 @@ define_ops! {
             shapes: &'z [ShapeCheck],
             targets: &'z [BlockId],
         },
+        /// Continues at the block of `targets` for the one of `cases` that the
+        /// `Repr::Int32` input 0 equals, or at the last block of `targets`,
+        /// which comes after those of the cases, if it equals none. The cases
+        /// are in ascending order, without duplicates.
+        Int32Switch {
+            cases: &'z [i32],
+            targets: &'z [BlockId],
+        },
         /// Returns input 0 from the function, as is: the `End` bytecode, and the
         /// `Return` bytecode of a value whose empty value became `undefined`.
         Return,
@@ -1321,9 +1348,9 @@ define_ops! {
             call: Option<u32>,
         },
         // Numbers and strings.
-        /// The `Repr::Int32` of the tagged input 0, which must be an int32: a
-        /// branch on `BranchCondition::Int32Value` decides that first. Of a
-        /// boolean (see `BranchCondition::Int32OrBoolean`), it is 0 or 1.
+        /// The low 32 bits of the tagged input as a `Repr::Int32`. The
+        /// preceding test decides whether it must be an int32 or may be
+        /// another value whose low bits are its ToInt32.
         UnboxInt32,
         /// The absolute value of the `Repr::Int32` input 0, which must not be
         /// `i32::MIN`, as a `Repr::Int32`.
@@ -1441,7 +1468,7 @@ define_ops! {
         // Arrays.
         /// Exits with `ExitKind::SlowPath` unless input 0 is an array that
         /// `Array.prototype.push` appends to without any observable step: an
-        /// extensible array with a writable length, no proxy target, with packed
+        /// extensible array with a writable length, no proxy target, with dense
         /// indexed storage or none yet, whose prototype is the realm's
         /// `%Array.prototype%`. The code depends on arrays inheriting no
         /// elements from there. Input 1 is the `CellAddress` of input 0. The
@@ -1462,11 +1489,11 @@ define_ops! {
         /// `Repr::Int32`.
         AppendElement,
         /// Takes the last element of the object at the `Repr::Pointer` input 0,
-        /// whose packed elements number one more than the `Repr::Int32` input 1,
+        /// whose dense elements number one more than the `Repr::Int32` input 1,
         /// which is below their capacity: stores the empty value in its place
         /// and counts the elements as input 1, like the runtime does where it
         /// keeps the elements (see `Object::truncate_indexed_elements()`). The
-        /// node's value is the element, as a tagged value.
+        /// node's value is the element or the empty value for a hole.
         PopElement,
         /// `Array.prototype.push` of the tagged input 1 to the array input 0, of
         /// a kind `CheckAppendableArray` accepts, through
@@ -1568,14 +1595,13 @@ define_ops! {
         /// input 0 (or adds it) that an entry of property lookup cache `cache`
         /// of executable `executable` has for the object's shape, like the
         /// interpreter's handler of the `PutById` or `DefineField` instruction
-        /// at `pc`, as a `Repr::Bool` telling whether it did. Other values than
+        /// as a `Repr::Bool` telling whether it did. Other values than
         /// objects are not stored to. `property` is the index of the property's
         /// name in the executable's property key table, or `u32::MAX` for
         /// anything but normal puts: megamorphic caches with one also look in
         /// the VM's keyed store cache, which the runtime fills for them.
         ProbePropertyStore {
             executable: u32,
-            pc: u32,
             cache: u32,
             property: u32,
         },
@@ -1828,7 +1854,7 @@ impl<'z> Op<'z> {
                 if_false,
                 fallback,
             } => inline(&[*if_true, *if_false, *fallback]),
-            Op::ShapeSwitch { targets, .. } => Successors::Cases(targets),
+            Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. } => Successors::Cases(targets),
             _ => inline(&[]),
         }
     }
@@ -1851,7 +1877,7 @@ impl<'z> Op<'z> {
                 visit(*if_false);
                 visit(*fallback);
             }
-            Op::ShapeSwitch { targets, .. } => {
+            Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. } => {
                 for block in *targets {
                     visit(*block);
                 }
@@ -1860,8 +1886,8 @@ impl<'z> Op<'z> {
         }
     }
 
-    /// Makes a control node continue at `map(block)` where it continued at `block`. A shape switch that changes
-    /// gets its new list of blocks from `zone`.
+    /// Makes a control node continue at `map(block)` where it continued at `block`. A switch that changes gets
+    /// its new list of blocks from `zone`.
     fn map_successors(&mut self, zone: &'z Zone, map: impl Fn(BlockId) -> BlockId) {
         match self {
             Op::Jump { target } => *target = map(*target),
@@ -1878,7 +1904,9 @@ impl<'z> Op<'z> {
                 *if_false = map(*if_false);
                 *fallback = map(*fallback);
             }
-            Op::ShapeSwitch { targets, .. } if targets.iter().any(|block| map(*block) != *block) => {
+            Op::ShapeSwitch { targets, .. } | Op::Int32Switch { targets, .. }
+                if targets.iter().any(|block| map(*block) != *block) =>
+            {
                 *targets = zone.alloc_slice_from_iter(targets.iter().map(|block| map(*block)));
             }
             _ => {}
@@ -1887,7 +1915,7 @@ impl<'z> Op<'z> {
 }
 
 /// The blocks a control node can continue at (see `Op::successors()`):
-/// those of jumps and branches inline, and the cases of shape switches.
+/// those of jumps and branches inline, and the cases of switches.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Successors<'z> {
     Inline { blocks: [BlockId; 3], count: u8 },
@@ -2678,6 +2706,51 @@ impl<'z> Graph<'z> {
             (Op::Constant(bits), Some(Repr::Int32)) => Some((*bits as u32).cast_signed()),
             _ => None,
         }
+    }
+
+    /// The comparison a block branches on and its unrefined operands.
+    pub fn int32_branch(&self, block: BlockId) -> Option<Int32Branch> {
+        let control = self.control(block);
+        let Op::Branch {
+            condition: BranchCondition::Bool,
+            if_true,
+            if_false,
+        } = control.op
+        else {
+            return None;
+        };
+        let compare = self.node(self.unrefined(control.inputs[0]));
+        let Op::Int32Compare { comparison } = compare.op else {
+            return None;
+        };
+        Some(Int32Branch {
+            comparison,
+            lhs: self.unrefined(compare.inputs[0]),
+            rhs: self.unrefined(compare.inputs[1]),
+            if_true,
+            if_false,
+        })
+    }
+
+    /// By how much `next` changes the phi `phi`, if that is a constant, and
+    /// whether the change exits on overflow.
+    pub fn int32_step(&self, phi: NodeId, next: NodeId) -> Option<(i64, bool)> {
+        let node = self.node(self.unrefined(next));
+        let (op, exits_on_overflow) = match node.op {
+            Op::Int32Binary { op } => (op, true),
+            Op::Int32WrappingBinary { op } => (op, false),
+            _ => return None,
+        };
+        if self.unrefined(node.inputs[0]) != phi {
+            return None;
+        }
+        let constant = i64::from(self.int32_constant(node.inputs[1])?);
+        let step = match op {
+            BinaryOp::Add => constant,
+            BinaryOp::Sub => -constant,
+            _ => return None,
+        };
+        (step != 0).then_some((step, exits_on_overflow))
     }
 
     /// The value `id` refines, through any number of refinements (see

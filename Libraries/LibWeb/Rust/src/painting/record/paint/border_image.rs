@@ -752,12 +752,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
     } else {
         source
     };
-    let is_gradient = matches!(
-        source,
-        StyleValueData::LinearGradient { .. }
-            | StyleValueData::RadialGradient { .. }
-            | StyleValueData::ConicGradient { .. }
-    );
+    let is_gradient = source.is_generated_image();
 
     let slice_value = style_queries::handle_value(values.slice).expect("computed image slice lost its style value");
     let (slice_values, fill) = match slice_value {
@@ -822,6 +817,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
             ImageContent::Vector {
                 image,
                 has_active_view_box,
+                ..
             } => {
                 // https://drafts.csswg.org/css-backgrounds-3/#border-image-source
                 // An image without a natural size is sized to the border image area.
@@ -847,7 +843,7 @@ pub(crate) fn paint_nine_piece_image<O: Observer>(
                     size,
                 )
             }
-            ImageContent::None => return false,
+            ImageContent::None | ImageContent::Captured(_) => return false,
         }
     };
     // Numeric gradient slices use CSS coordinates; the generated image and percentage slices already include zoom.

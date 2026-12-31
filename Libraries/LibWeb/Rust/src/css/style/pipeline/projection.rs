@@ -549,6 +549,8 @@ struct ShadowLinks {
     shadow_root: Option<StyleNodeID>,
     /// A shadow root's host.
     host: Option<StyleNodeID>,
+    /// The root of a document element's view transition tree, whose host it is, though it is not its shadow root.
+    view_transition_root: Option<StyleNodeID>,
     /// A slot's assigned nodes, text nodes included, in the order the DOM assigned them.
     assigned_nodes: SharedList<StyleNodeID>,
     /// Every part name the element is addressable by, each with the host of the level that name
@@ -871,6 +873,7 @@ impl StructuralFlagsColumn {
 /// only the host's [`ProjectionWriter`] writes, with the generations transactions take of them.
 #[derive(Clone, Default)]
 pub(in crate::css::style) struct Projection {
+    pub(in crate::css::style) texts: Option<Arc<super::super::text_selectors::TextSelectors>>,
     /// The rows as the host last published them.
     rows: ColumnSnapshot<Row, ROWS_PER_CHUNK>,
     /// The elements' shadow relations as the host last published them, which are read as published.
@@ -969,6 +972,7 @@ pub(in crate::css::style) enum ElementChange {
     /// The element's id, before and now.
     Id(StyleAtomID, StyleAtomID),
     State(StateFact),
+    Text(StyleAtomID),
 }
 
 impl<T> SharedList<T> {
@@ -990,6 +994,14 @@ impl WrittenRows {
 }
 
 impl Projection {
+    pub(in crate::css::style) fn note_text_change(&mut self, node: StyleNodeID, argument: StyleAtomID) {
+        self.changes.push((node, ElementChange::Text(argument)));
+    }
+
+    pub(in crate::css::style) fn has_pending_text_changes(&self) -> bool {
+        self.texts.as_ref().is_some_and(|texts| !texts.dirty.is_empty())
+    }
+
     /// Counts the rows of every generation the projection holds, each chunk once, and its
     /// catalogs and change sets, with the live elements it holds.
     pub(in crate::css::style) fn report_memory(&self, report: &mut crate::css::style::memory_report::MemoryReport) {
@@ -2037,6 +2049,25 @@ impl Projection {
         self.shadow(shadow_root)?.host
     }
 
+    /// The root of the view transition tree of `host`, a document element.
+    #[must_use]
+    pub(in crate::css::style) fn view_transition_root_of(&self, host: StyleNodeID) -> Option<StyleNodeID> {
+        self.shadow(host)?.view_transition_root
+    }
+
+    /// The roots of the trees whose elements stand for pseudo-elements of `host`: its shadow root and the root of its
+    /// view transition tree.
+    pub(in crate::css::style) fn pseudo_element_tree_roots(
+        &self,
+        host: StyleNodeID,
+    ) -> impl Iterator<Item = StyleNodeID> + '_ {
+        let shadow = self.shadow(host);
+        shadow
+            .and_then(|links| links.shadow_root)
+            .into_iter()
+            .chain(shadow.and_then(|links| links.view_transition_root))
+    }
+
     #[must_use]
     pub(in crate::css::style) fn assigned_slot_of(&self, node: StyleNodeID) -> Option<StyleNodeID> {
         match node.text_index() {
@@ -2167,7 +2198,8 @@ impl Projection {
     }
 
     /// The elements whose [`Self::inheritance_parent`] is `node`: a shadow host's shadow root
-    /// children, a slot's assigned elements, and the children assigned to no slot.
+    /// children, a slot's assigned elements, the children assigned to no slot, and the children of
+    /// the root of a document element's view transition tree.
     pub(in crate::css::style) fn style_children(&self, node: StyleNodeID) -> impl Iterator<Item = StyleNodeID> + '_ {
         let shadow = self.shadow(node);
         let shadow_root_children = shadow
@@ -2179,7 +2211,14 @@ impl Projection {
             assigned.element_index().is_some() && self.assigned_slot_of(assigned) == Some(node)
         });
         let own_children = self.own_style_children(node, shadow);
-        shadow_root_children.chain(assigned_elements).chain(own_children)
+        let view_transition_children = shadow
+            .and_then(|links| links.view_transition_root)
+            .into_iter()
+            .flat_map(|root| self.children(root));
+        shadow_root_children
+            .chain(assigned_elements)
+            .chain(own_children)
+            .chain(view_transition_children)
     }
 
     /// The children of `node`, whose shadow links are `shadow`, that are assigned to no slot.
@@ -2838,6 +2877,20 @@ impl<'a> SelectorSubject for ProjectionSubject<'a> {
     }
 
     #[inline]
+    fn text_matches(&self, node: StyleNodeID, argument: StyleAtomID, negated: bool) -> bool {
+        self.projection
+            .texts
+            .as_ref()
+            .is_some_and(|texts| texts.matches(node, argument, self.side, negated))
+    }
+
+    fn text_selector_allowed(&self, node: StyleNodeID, selector: crate::css::selector::Selector<'_>) -> bool {
+        self.projection
+            .texts
+            .as_ref()
+            .is_none_or(|texts| texts.allowed(self.projection, node, selector))
+    }
+
     fn features(&self, row: ProjectionRow<'a>) -> ProjectionRow<'a> {
         row
     }

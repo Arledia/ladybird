@@ -659,6 +659,18 @@ impl Item {
         self.border_start + self.padding_start + self.inline_size + self.padding_end + self.border_end
     }
 
+    /// The size of the border box of this item with the space text-autospace inserts before it, less what its negative
+    /// margins let it take of its neighbors' space.
+    pub(super) fn inline_size_with_gap_and_negative_margins(
+        &self,
+        prepared: &prepared_inline_content::PreparedInlineContent,
+    ) -> CssPixels {
+        let zero = CssPixels::default();
+        // NB: The start margin includes the gap.
+        let gap = self.autospace_gap(prepared);
+        self.border_box_inline_size() + gap + (self.margin_start - gap).min(zero) + self.margin_end.min(zero)
+    }
+
     /// The space that text-autospace inserts before this text item, if it starts where its prepared item does.
     pub(super) fn autospace_gap(&self, prepared: &prepared_inline_content::PreparedInlineContent) -> CssPixels {
         self.autospace_gap_and_part_on_left(prepared).0
@@ -4603,6 +4615,7 @@ fn sequence_length<'item>(
     include_first_whole_item: bool,
 ) -> (usize, SequenceEnd) {
     let mut length = 0;
+    let mut has_content = false;
     for item in items {
         match item.type_ {
             ItemType::ForcedBreak => return (length, SequenceEnd::ForcedBreak),
@@ -4611,6 +4624,13 @@ fn sequence_length<'item>(
             //     the end of the block, offer no soft wrap opportunity: They stay on the line with the content
             //     before them. Neither does an absolutely positioned box, which takes no room on the line.
             ItemType::InlineEdge | ItemType::AbsolutelyPositionedElement => {
+                length += 1;
+                continue;
+            }
+            // NB: A float offers no opportunity within a word either. One before the word goes beside the line it is on,
+            //     whether or not the word fits there.
+            // FIXME: A float that fits beside the start of the word leaves less room for the rest of it.
+            ItemType::FloatingElement if has_content => {
                 length += 1;
                 continue;
             }
@@ -4646,6 +4666,7 @@ fn sequence_length<'item>(
             return (length, SequenceEnd::SoftWrapInText);
         }
         length += 1;
+        has_content = true;
     }
     (length, SequenceEnd::Other)
 }
@@ -4725,6 +4746,13 @@ fn sequence_inline_extent<'item>(
 ) -> CssPixels {
     let mut last_content = None::<(usize, CssPixels)>;
     for (index, item) in items.clone().enumerate() {
+        // NB: White space at the end of a line hangs or is removed no matter which boxes out of flow come after it.
+        if matches!(
+            item.type_,
+            ItemType::AbsolutelyPositionedElement | ItemType::FloatingElement
+        ) {
+            continue;
+        }
         let whitespace = item.trailing_whitespace;
         if whitespace.length_in_code_units == 0 {
             last_content = Some((index, CssPixels::default()));

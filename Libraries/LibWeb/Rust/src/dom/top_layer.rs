@@ -31,8 +31,6 @@ use libgc_api::Trace;
 use super::element_core::ELEMENT_EXTRA_CONTAINED_IN_TOP_LAYER;
 use super::element_core::ELEMENT_EXTRA_IN_TOP_LAYER;
 use super::element_core::ELEMENT_EXTRA_RENDERED_IN_TOP_LAYER;
-use super::hooks;
-use super::hooks::TopLayerStep;
 use super::layout_invalidation::LayoutTreeUpdateReason;
 use super::layout_invalidation::set_needs_layout_tree_update;
 use super::node_ref::NodeRef;
@@ -41,6 +39,7 @@ use super::rare_extras::rare_extras;
 use super::rooted_nodes::with_rooted_nodes;
 use super::slots::NodeListField;
 use crate::css::element_states::{is_being_activated, set_node_and_ancestors_being_activated};
+use crate::css::state_invalidation::invalidate_after_subtree_place_changed;
 use crate::css::style::element_facts;
 use crate::dom::queries::flat_tree_parent;
 use crate::stage::MainThread;
@@ -194,7 +193,8 @@ fn set_rendered_in_top_layer(main_thread: &mut MainThread<'_>, element: NodeRef,
     // NB: The top layer is one of the few element facts the tree build reads that moves during the element's lifetime,
     //     so the style mirror is told here rather than where the element arrives.
     element_facts::record_element_facts(main_thread, element, element_facts::ELEMENT_FACTS_ALL);
-    hooks::top_layer_step(main_thread, element, TopLayerStep::RenderedInTopLayerChanged);
+    // NB: Changing the top layer boundary moves ancestor state even when focus and the pointer stay put.
+    invalidate_after_subtree_place_changed(element);
     // NB: The being activated state reaches the flat tree ancestors up to the next top layer boundary.
     if is_being_activated(element) {
         set_node_and_ancestors_being_activated(main_thread, flat_tree_parent(element), !rendered_in_top_layer);
@@ -207,7 +207,7 @@ fn note_membership_change(main_thread: &mut MainThread<'_>, element: NodeRef) {
         .push(element);
 }
 
-pub(super) fn has_pending_top_layer_changes(document: NodeRef) -> bool {
+pub(crate) fn has_pending_top_layer_changes(document: NodeRef) -> bool {
     top_layer_lists(document).is_some_and(|lists| !lists.pending_membership_changes.is_empty())
 }
 
@@ -220,14 +220,12 @@ pub extern "C" fn rust_dom_document_has_pending_top_layer_changes(document: Entr
 /// A membership change builds the element's box again: the layout tree build plans the child list of the viewport, where
 /// the boxes of the top layer members are, and the list the element's box was in before. Runs after style update so
 /// that the build sees the elements' up-to-date computed display.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_dom_document_process_pending_top_layer_changes(document: EntryNode<'_>) {
-    let (mut main_thread, document) = document.enter();
+pub(crate) fn process_pending_top_layer_changes(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if !has_pending_top_layer_changes(document) {
         return;
     }
-    let lists = ensure_top_layer_lists(&mut main_thread, document);
-    with_rooted_nodes(&mut main_thread, |main_thread, elements| {
+    let lists = ensure_top_layer_lists(main_thread, document);
+    with_rooted_nodes(main_thread, |main_thread, elements| {
         for index in 0..lists.pending_membership_changes.len() {
             elements.push(lists.pending_membership_changes.get(index));
         }
@@ -241,11 +239,7 @@ pub extern "C" fn rust_dom_document_process_pending_top_layer_changes(document: 
     });
     // NB: The box an element that left the top layer had in the viewport's list may no longer be bound to the element,
     //     so the viewport's list is planned again whatever the elements' marks find.
-    set_needs_layout_tree_update(
-        &mut main_thread,
-        document,
-        LayoutTreeUpdateReason::TopLayerMembershipChange,
-    );
+    set_needs_layout_tree_update(main_thread, document, LayoutTreeUpdateReason::TopLayerMembershipChange);
 }
 
 /// https://drafts.csswg.org/css-position-4/#add-an-element-to-the-top-layer
@@ -339,7 +333,7 @@ fn process_top_layer_removals(main_thread: &mut MainThread<'_>, document: NodeRe
     while index < lists.pending_top_layer_removals.len() {
         let element = lists.pending_top_layer_removals.get(index);
         // FIXME: Implement the overlay property.
-        if hooks::top_layer_step(main_thread, element, TopLayerStep::IsRendered) {
+        if element.cpp_flags().is_rendered() {
             index += 1;
             continue;
         }

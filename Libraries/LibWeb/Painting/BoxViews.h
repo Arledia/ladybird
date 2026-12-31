@@ -15,7 +15,6 @@
 #include <LibWeb/Layout/NodeArena.h>
 #include <LibWeb/Painting/BoxModelMetrics.h>
 #include <LibWeb/Painting/PaintableTypes.h>
-#include <LibWeb/TextAffinity.h>
 
 namespace Web::Painting {
 
@@ -30,17 +29,14 @@ WEB_API Layout::Node* layout_node_for_committed_slot(Layout::BegunRead const&, L
 
 WEB_API CSSPixelRect absolute_rect(Layout::Node const&);
 WEB_API CSSPixelRect absolute_border_box_rect(Layout::Node const&);
-WEB_API CSSPixelPoint absolute_position(Layout::Node const&);
 WEB_API CSSPixelSize content_size(Layout::Node const&);
 WEB_API CSSPixels content_width(Layout::Node const&);
 WEB_API CSSPixels content_height(Layout::Node const&);
 WEB_API BoxModelMetrics box_model(Layout::Node const&);
-WEB_API CSSPixelRect transform_reference_box(Layout::Node const&);
 WEB_API Optional<CSSPixelRect> scrollable_overflow_rect(Layout::Node const&);
 
 WEB_API bool is_visible(Layout::Node const&);
 WEB_API bool has_stacking_context(Layout::Node const&);
-WEB_API CSS::Display display(Layout::Node const&);
 WEB_API bool is_navigable_container_viewport_paintable(Layout::Node const&);
 
 // What maps the CSS-pixel geometry of the document's boxes to and from its viewport: the document's visual context tree,
@@ -55,15 +51,8 @@ WEB_API CSSPixelRect visible_rect_in_containing_blocks(Layout::Node const&, CSSP
 // hide it.
 WEB_API CSSPixelPoint point_to_page(Layout::Node const&, CSSPixelPoint, Layout::RustFFI::ViewportSpace);
 
-WEB_API Optional<Layout::RustFFI::SvgGeometry> svg_geometry(Layout::Node const&);
 WEB_API Optional<String> grid_layout_json(Layout::Node const&, UniqueNodeID);
 WEB_API Optional<String> flex_layout_json(Layout::Node const&, UniqueNodeID);
-
-// The caret layout gives a cursor position, its viewport rect mapped through `viewport_mapping`.
-WEB_API Layout::RustFFI::FfiCaret caret_at_position(Layout::BegunRead const&, DOM::Position const&, Layout::RustFFI::FfiViewportMapping);
-
-// Per-document paint facts the recording inputs carry, resolved once per recording.
-WEB_API Layout::RustFFI::FfiCaretPaint resolve_document_caret_paint(Layout::BegunRead const&, DOM::Document&);
 
 // The node a layout row stands for, as the arena names it.
 WEB_API DOM::NodeIdentity node_identity_of(Layout::RustFFI::FfiNodeIdentity);
@@ -81,7 +70,7 @@ WEB_API void set_needs_repaint_in_subtree(Layout::Node const&);
 // itself.
 WEB_API void request_document_repaint(DOM::Document const&, InvalidateDisplayList);
 
-WEB_API void repaint_after_style_change(Layout::Node const&, CSS::RequiredInvalidationAfterStyleChange const&);
+WEB_API void repaint_after_style_change(Layout::Node const&, u32 damage);
 
 WEB_API CSSPixelRect bounding_client_rect(Layout::Node const&, Layout::RustFFI::FfiViewportMapping const&);
 

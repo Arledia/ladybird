@@ -229,22 +229,21 @@ fn serialize_a_dimension(sink: &mut TextSink, value: f64, unit_name: &str, mode:
     sink.push_ascii(unit_name);
 }
 
-/// Mirrors Web::CSS::RequestURLModifier::to_utf16_string. Modifier types follow the C++
-/// `RequestURLModifier::Type` declaration order: CrossOrigin, Integrity, ReferrerPolicy.
 fn serialize_request_url_modifier(sink: &mut TextSink, modifier: &crate::css::style_value::RetainedRequestUrlModifier) {
     use crate::css::css_enums::{cross_origin_modifier_value, referrer_policy_modifier_value};
-    match modifier.modifier_type() {
-        0 => {
+    use crate::css::style_value::RetainedRequestUrlModifier;
+    match modifier {
+        RetainedRequestUrlModifier::CrossOrigin(value) => {
             sink.push_ascii("cross-origin(");
-            sink.push_ascii(cross_origin_modifier_value::NAMES[modifier.enum_value() as usize]);
+            sink.push_ascii(cross_origin_modifier_value::NAMES[*value as usize]);
         }
-        1 => {
+        RetainedRequestUrlModifier::Integrity(value) => {
             sink.push_ascii("integrity(");
-            with_fly_string_units(modifier.string_value(), |units| serialize_a_string(sink, &units));
+            with_fly_string_units(value, |units| serialize_a_string(sink, &units));
         }
-        _ => {
+        RetainedRequestUrlModifier::ReferrerPolicy(value) => {
             sink.push_ascii("referrer-policy(");
-            sink.push_ascii(referrer_policy_modifier_value::NAMES[modifier.enum_value() as usize]);
+            sink.push_ascii(referrer_policy_modifier_value::NAMES[*value as usize]);
         }
     }
     sink.push_ascii(")");
@@ -1045,6 +1044,11 @@ pub fn serialize_style_value(sink: &mut TextSink, value: &StyleValueData, mode: 
         }
         StyleValueData::ContrastColor { color, .. } => {
             sink.push_ascii("contrast-color(");
+            serialize_style_value(sink, color.data(), mode);
+            sink.push_ascii(")");
+        }
+        StyleValueData::ColorImage { color } => {
+            sink.push_ascii("image(");
             serialize_style_value(sink, color.data(), mode);
             sink.push_ascii(")");
         }
@@ -2688,7 +2692,6 @@ pub fn display_to_string(display: FfiDisplay) -> ak::Utf16String {
     sink.into_utf16_string()
 }
 
-/// Port of Web::CSS::Display::to_string, including to_keyword's short-form precedence.
 fn serialize_display(sink: &mut TextSink, display: FfiDisplay) {
     use crate::css::css_enums::{display_box, display_inside, display_internal, display_outside};
     use crate::css::display::{DISPLAY_TAG_BOX, DISPLAY_TAG_INTERNAL};
@@ -3058,6 +3061,15 @@ pub(crate) fn serialize_shorthand(
             if !slice_fills && !all_initial {
                 return;
             }
+        }
+        // NB: Like other engines, this gives the initial value as its shortest form.
+        if shorthand_property == property_id::BORDER_IMAGE
+            && components
+                .iter()
+                .all(|&(id, _)| longhand(id) == Some(&*shorthand::initial(id)))
+        {
+            sink.push_ascii("none");
+            return;
         }
         for (index, &(id, separator)) in components.iter().enumerate() {
             if index > 0 {
@@ -3478,50 +3490,6 @@ pub(crate) fn serialize_shorthand(
         return serialize_a_positional_value_list(sink, &entries, mode);
     }
     default_serialize(sink);
-}
-
-fn with_view_units<R>(view: crate::css::ffi_support::FfiUtf16View<'_>, f: impl FnOnce(StringUnits) -> R) -> R {
-    with_fly_string_units(view.units().unwrap_or(TokenizerInput::Latin1(&[])), f)
-}
-
-fn raw_string_of(sink: TextSink) -> usize {
-    sink.into_utf16_string().into_raw()
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-an-identifier
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_an_identifier(ident: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    let mut sink = TextSink::new();
-    with_view_units(ident, |units| serialize_an_identifier(&mut sink, &units));
-    raw_string_of(sink)
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-a-string
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_string(string: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    let mut sink = TextSink::new();
-    with_view_units(string, |units| serialize_a_string(&mut sink, &units));
-    raw_string_of(sink)
-}
-
-/// https://drafts.csswg.org/cssom/#serialize-a-url
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_url(url: crate::css::ffi_support::FfiUtf16View<'_>) -> usize {
-    // To serialize a URL means to create a string represented by "url(", followed by the serialization of the URL as a
-    // string, followed by ")".
-    let mut sink = TextSink::new();
-    sink.push_ascii("url(");
-    with_view_units(url, |units| serialize_a_string(&mut sink, &units));
-    sink.push_ascii(")");
-    raw_string_of(sink)
-}
-
-// https://drafts.csswg.org/cssom/#serialize-a-css-value
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_serialize_a_number(value: f64) -> usize {
-    let mut sink = TextSink::new();
-    serialize_a_number(&mut sink, value, SerializationMode::Normal);
-    raw_string_of(sink)
 }
 
 #[unsafe(no_mangle)]

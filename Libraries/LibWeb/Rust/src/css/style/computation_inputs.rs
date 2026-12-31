@@ -9,33 +9,26 @@
 use super::bridge::{
     FfiCustomFunctionEntry, FfiDocumentStyleComputationInputs, FfiHostHandle, FfiStyleSheetResourceContextEntry,
 };
+use super::non_author_sheets::{NonAuthorOrigin, non_author_sheets};
 use super::rule_cache::add_custom_functions_of_scope;
 use super::scope_sheets::{
-    FfiNonAuthorSheets, FfiScopeSheets, for_each_sheet, non_author_sheets, parent_style_scope,
-    publish_rule_caches_of_document, style_engine_tree_scope, with_rule_cache,
+    FfiScopeSheets, for_each_sheet, parent_style_scope, publish_rule_caches_of_document, style_engine_tree_scope,
+    with_rule_cache,
 };
-use super::sheet_input::{host_of, with_base_url};
+use super::sheet_input::{host_of, style_resource_base_url};
 use super::style_computer::media_features_for_style_update;
 use crate::css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+use crate::dom::dispatch::document_with_api_base_url;
 use crate::dom::document_shadow_roots::shadow_roots;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::FastSet;
-use std::ffi::c_void;
 use std::sync::Arc;
 
 unsafe extern "C" {
     /// Fills in the inputs that C++ keeps of `document`, which `inputs` borrows from until the document changes.
     fn web_css_fill_document_computation_inputs(document: &NodeCell, inputs: &mut FfiDocumentStyleComputationInputs);
-    /// Calls `call` with the API base URL of the relevant settings object of `document`.
-    fn web_css_lend_api_base_url(
-        document: &NodeCell,
-        context: *mut c_void,
-        call: unsafe extern "C" fn(*mut c_void, ak::Span<'_, u8>),
-    );
-    /// Whether the sheet has neither a base URL nor a location of its own, and `document` owns it.
-    fn web_css_sheet_resolves_against_api_base_url(companion: *const c_void, document: &NodeCell) -> bool;
 }
 
 /// The resource contexts of the document's style sheets as the last transaction was lent them, and what they were
@@ -43,15 +36,15 @@ unsafe extern "C" {
 /// either has moved on.
 pub(super) struct StyleSheetResourceContexts {
     /// What the entries borrow.
-    base_urls: Vec<Box<[u8]>>,
+    base_urls: Vec<Box<str>>,
     entries: Vec<FfiStyleSheetResourceContextEntry>,
     style_sheet_set_generation: u64,
-    document_api_base_url: Box<[u8]>,
+    document_api_base_url: Box<str>,
     version: u64,
 }
 
 impl StyleSheetResourceContexts {
-    fn append(&mut self, source_identity: u64, base_url: Box<[u8]>, origin_clean: bool) {
+    fn append(&mut self, source_identity: u64, base_url: Box<str>, origin_clean: bool) {
         self.entries.push(FfiStyleSheetResourceContextEntry {
             source_identity,
             base_url: base_url.as_ptr(),
@@ -68,13 +61,10 @@ impl StyleSheetResourceContexts {
         if !collected.insert(sheet.identity()) {
             return;
         }
-        // SAFETY: The state of the sheet is live, as is the document.
-        let base_url = if unsafe { web_css_sheet_resolves_against_api_base_url(sheet.companion(), document.cell()) } {
+        let base_url = if sheet.source().own_base_url().is_none() && sheet.owning_document() == Some(document) {
             self.document_api_base_url.clone()
         } else {
-            let mut base_url = Box::default();
-            with_base_url(sheet, None, &mut |lent| base_url = lent.into());
-            base_url
+            style_resource_base_url(sheet, None).into()
         };
         self.append(
             sheet.identity(),
@@ -92,7 +82,7 @@ impl StyleSheetResourceContexts {
         }
     }
 
-    fn collect(document: NodeRef, document_api_base_url: Box<[u8]>, version: u64) -> Self {
+    fn collect(document: NodeRef, document_api_base_url: Box<str>, version: u64) -> Self {
         let mut contexts = Self {
             base_urls: Vec::new(),
             entries: Vec::new(),
@@ -102,25 +92,14 @@ impl StyleSheetResourceContexts {
         };
         let mut collected = FastSet::default();
         let mut collect = |sheet: &NativeStyleSheet| contexts.collect_sheet(document, sheet, &mut collected);
-        non_author_sheets(document, FfiNonAuthorSheets::UserAgent, &mut collect);
-        non_author_sheets(document, FfiNonAuthorSheets::User, &mut collect);
+        non_author_sheets(document, NonAuthorOrigin::UserAgent, &mut collect);
+        non_author_sheets(document, NonAuthorOrigin::User, &mut collect);
         for_each_sheet(document, FfiScopeSheets::Active, &mut collect);
         for shadow_root in shadow_roots(document) {
             for_each_sheet(shadow_root, FfiScopeSheets::Active, &mut collect);
         }
         contexts
     }
-}
-
-fn api_base_url(document: NodeRef) -> Box<[u8]> {
-    unsafe extern "C" fn copy(result: *mut c_void, url: ak::Span<'_, u8>) {
-        // SAFETY: The context is the result below, for the duration of the call.
-        unsafe { *result.cast::<Box<[u8]>>() = url.as_slice().into() };
-    }
-    let mut result = Box::<[u8]>::default();
-    // SAFETY: The document is live, and the result outlives the call.
-    unsafe { web_css_lend_api_base_url(document.cell(), (&raw mut result).cast(), copy) };
-    result
 }
 
 /// Whether a style scope of `document` holds a `@starting-style` rule, without which every element's starting style is
@@ -182,7 +161,7 @@ fn has_function_rules(document: NodeRef) -> bool {
 
 /// What a style update's document computation inputs lend the engine for the call that takes them, which copies what it
 /// keeps.
-pub struct LentComputationInputs {
+pub(super) struct LentComputationInputs {
     pub(super) inputs: FfiDocumentStyleComputationInputs,
     /// What the inputs borrow.
     _custom_functions: Vec<FfiCustomFunctionEntry>,
@@ -190,19 +169,18 @@ pub struct LentComputationInputs {
 
 /// Gathers the computation inputs of `document` for the call that takes them, which must come before anything changes
 /// the document.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_gather_computation_inputs(document: EntryNode<'_>) -> *mut LentComputationInputs {
-    let (_, document) = document.enter();
+pub(super) fn gather_computation_inputs(document: NodeRef) -> LentComputationInputs {
     let host = host_of(document);
     let memo = host.engine_memo();
     publish_rule_caches_of_document(document);
 
-    let document_api_base_url = api_base_url(document);
+    let api_document = document_with_api_base_url(document);
+    let document_api_base_url = api_document.document_object().borrow_base_url();
     let mut contexts = memo.style_sheet_resource_contexts.borrow_mut();
     let contexts = match &mut *contexts {
         Some(contexts)
             if contexts.style_sheet_set_generation == document.document_core().style_sheet_set_generation()
-                && contexts.document_api_base_url == document_api_base_url =>
+                && *contexts.document_api_base_url == *document_api_base_url.as_str() =>
         {
             contexts
         }
@@ -210,7 +188,7 @@ pub extern "C" fn style_engine_gather_computation_inputs(document: EntryNode<'_>
             let version = contexts.as_ref().map_or(0, |contexts| contexts.version) + 1;
             contexts.insert(StyleSheetResourceContexts::collect(
                 document,
-                document_api_base_url,
+                document_api_base_url.as_str().into(),
                 version,
             ))
         }
@@ -263,8 +241,8 @@ pub extern "C" fn style_engine_gather_computation_inputs(document: EntryNode<'_>
     };
     // SAFETY: The document is live.
     unsafe { web_css_fill_document_computation_inputs(document.cell(), &mut inputs) };
-    Box::into_raw(Box::new(LentComputationInputs {
+    LentComputationInputs {
         inputs,
         _custom_functions: custom_functions,
-    }))
+    }
 }

@@ -8,12 +8,15 @@
 //! reads and writes in place.
 
 use crate::css::style::scope_sheets::{STYLE_SCOPE_INITIAL_FLAGS, StyleScopeField};
+use crate::dom::queries::hovered_element_of;
+use crate::html::available_images::AvailableImagesField;
 use ak::time::Duration;
 use core::cell::Cell;
 use core::ffi::c_void;
 use core::mem::MaybeUninit;
 use core::num::NonZeroU32;
 use core::ptr::NonNull;
+use libweb_html_tokenizer::parser::QuirksMode;
 use std::rc::Rc;
 
 use libgc_api::Trace;
@@ -27,11 +30,12 @@ use liburl_rust::url::{BasicParseOptions, basic_parse};
 use libwebcommon_rust::html::sandboxing_flag_set::SandboxingFlagSet;
 
 use super::anchor_name_map::AnchorNameMapField;
+use super::attributes::SharedElementDataField;
 use super::direct_getters::Field;
 use super::document_highlights::DocumentHighlightsField;
 use super::document_shadow_roots::ShadowRootLists;
 use super::element_tree_positions::ElementTreePositionsField;
-use super::event_target::EventTargetMember;
+use super::event_target::{EventTargetMember, EventTargetRef};
 use super::id_map::IdMapField;
 use super::node_ref::NodeRef;
 use super::selector_query::SelectorQueryCacheField;
@@ -40,10 +44,11 @@ use super::strings::FlyStringField;
 use super::strings::OptionalStringField;
 use super::strings::StringField;
 use super::subtree_insertion_scope::SubtreeInsertionScopeField;
-use super::trace::ForeignCellMember;
 use super::trace::WrappableMember;
+use super::trace::{ForeignCellMember, InterfaceObjectMember};
 use super::visual_viewport::VisualViewportState;
 use super::weak_cells::WeakCoreListField;
+use crate::animations::document_animations::DocumentAnimationsField;
 use crate::css::style::document_style::DocumentStyleField;
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style::tree::TreeScopeID;
@@ -453,7 +458,7 @@ impl ElementMember {
 
     /// Stores `element`, or null, as GC::Member's assignment does, through the write barrier hook.
     #[inline(always)]
-    pub(super) fn set(&self, element: Option<NodePointer>) {
+    pub(crate) fn set(&self, element: Option<NodePointer>) {
         let compressed = element.map_or(0, NodePointer::compressed);
         store_member(&self.0, compressed);
     }
@@ -478,10 +483,8 @@ impl WindowMember {
     }
 }
 
-/// A field that holds a selection, laid out as C++'s GC::Member<Selection::Selection>, which is what C++ sees it as.
-#[derive(Trace)]
-#[repr(transparent)]
-pub struct SelectionMember(WrappableMember);
+/// The name of the type that C++ sees the field as, see build.rs.
+type InterfaceCellMember = InterfaceObjectMember;
 
 /// Laid out as C++'s GC::Member<HTML::DOMStringList>.
 #[derive(Trace)]
@@ -553,9 +556,9 @@ impl TimerMember {
     }
 }
 
-/// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid out
-/// as the pointer C++ sees it as. C++ sets it as the engine starts tracking the tree, and the host lives as long as the
-/// document.
+/// A field that holds the host of the style engine that tracks a document's tree, or null while none tracks it, laid
+/// out as the pointer C++ sees it as. Rust sets it as the engine starts tracking the tree, and the host lives as long
+/// as the document.
 #[repr(transparent)]
 pub struct StyleEngineHostField(Cell<*const DocumentHost>);
 
@@ -761,8 +764,8 @@ pub const DOCUMENT_EDITING_RUNNING_COMMAND_ACTION: u8 = 1 << 7;
 /// set. Whether a registry is scoped never changes, so this changes only with the registry.
 /// https://html.spec.whatwg.org/multipage/custom-elements.html#is-a-global-custom-element-registry
 pub const DOCUMENT_EXTRA_CUSTOM_ELEMENT_REGISTRY_IS_GLOBAL: u8 = 1 << 0;
-/// Whether the user has edited the document, which C++ sets as it records the first user edit, see
-/// DOM::Document::did_make_user_edit(). It is never cleared.
+/// Whether the user has edited the document, see did_make_user_edit() of editing/document_editing.rs. It is never
+/// cleared.
 pub const DOCUMENT_EXTRA_HAD_USER_EDITS: u8 = 1 << 1;
 /// Whether the areas of the image maps of the document's images need to be published again before its next hit test,
 /// which Rust keeps.
@@ -780,6 +783,14 @@ pub const DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE: u8 = 1 << 5;
 /// Whether a form or fieldset element has ever connected to the document. Its insertion steps set this
 /// before those of the controls inside it. Disconnecting the element leaves the bit set.
 pub const DOCUMENT_EXTRA_HAS_FORM_OR_FIELDSET_ELEMENT: u8 = 1 << 7;
+
+// The flags of a document's core that concern its style updates, a bit each in its style update flags byte.
+
+/// Whether a style update of the document has applied reactions.
+pub const DOCUMENT_STYLE_UPDATE_HAS_COMPLETED: u8 = 1 << 0;
+/// Whether a style update flew beside the event loop whose reactions have not been drained yet.
+pub const DOCUMENT_STYLE_UPDATE_HAS_FLOWN: u8 = 1 << 1;
+pub const DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION: u8 = 1 << 2;
 
 // The flags of a document's core that concern document.open(), document.write(), the loads of iframes and the expect
 // links that may block its rendering, its keyboard scroll state and its SVG paint resources, a bit each in its open
@@ -814,8 +825,7 @@ pub const DOCUMENT_VISIBILITY_STATE_HIDDEN: u8 = 1;
 /// DOM's mutations consume first, see DOM::Document::flush_deferred_style_change_event(). C++ keeps it as the style
 /// engine's state of it changes.
 pub const DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT: u8 = 1 << 0;
-/// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case. C++ keeps it as
-/// the document's mode changes.
+/// Whether the document is in quirks mode, where its IDs and classes match without their ASCII case.
 /// https://dom.spec.whatwg.org/#concept-document-quirks
 pub const DOCUMENT_STYLE_IN_QUIRKS_MODE: u8 = 1 << 1;
 /// Whether the document's top layer contains an element, which Rust keeps, see top_layer.rs, so that C++ reads the top
@@ -913,6 +923,10 @@ pub enum DocumentLifecycleFlag {
     CompletelyLoadedIsDeferred = 1 << 3,
     /// https://html.spec.whatwg.org/multipage/semantics.html#will-declaratively-refresh
     WillDeclarativelyRefresh = 1 << 4,
+    /// https://html.spec.whatwg.org/multipage/parsing.html#parser-cannot-change-the-mode-flag
+    ParserCannotChangeTheMode = 1 << 5,
+    /// https://dom.spec.whatwg.org/#concept-document-limited-quirks
+    InLimitedQuirksMode = 1 << 6,
 }
 
 #[repr(u8)]
@@ -934,6 +948,10 @@ pub enum DocumentCell {
     IntersectionObservers,
     ResizeObservers,
     ViewTransitions,
+    CssImageResources,
+    SharedResourceRequests,
+    SvgResourceDocuments,
+    Favicons,
 }
 
 /// https://html.spec.whatwg.org/multipage/dom.html#document-load-timing-info
@@ -976,6 +994,14 @@ pub enum DocumentReadyState {
     Loading,
     Interactive,
     Complete,
+}
+
+#[repr(u8)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PageDarkness {
+    Unknown,
+    Light,
+    Dark,
 }
 
 /// The state of a document that the DOM algorithms in Rust read, which C++ embeds in DOM::Document as its only storage
@@ -1031,12 +1057,14 @@ pub struct DocumentCore {
     heap: usize,
     /// The document's editing history, spellchecker and writing suggestions, see editing/document_editing.rs.
     editing: DocumentEditingField,
+    /// What the document knows of the animations associated with its elements.
+    animations: DocumentAnimationsField,
     /// The state of the steps of "the end" that run for the document, see html/the_end.rs.
     parser_end_state: EndStateField,
-    /// The selection associated with the document, which C++ makes as it initializes the document, and which never
-    /// changes after, see selection/core.rs.
+    /// The selection associated with the document, whatever its browsing context, which the bindings make as C++
+    /// initializes the document, and which never changes after, see selection/core.rs.
     /// https://w3c.github.io/selection-api/#dfn-selection
-    selection: SelectionMember,
+    pub(crate) selection: InterfaceCellMember,
     /// The custom element registry of the document, in what was padding after the selection.
     /// https://dom.spec.whatwg.org/#document-custom-element-registry
     custom_element_registry: CustomElementRegistryMember,
@@ -1048,7 +1076,7 @@ pub struct DocumentCore {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#unload-counter
     unload_counter: Cell<u32>,
     /// When the cursor last restarted its blink cycle, in nanoseconds of the monotonic clock.
-    cursor_blink_cycle_start_time_ns: Cell<i64>,
+    pub(super) cursor_blink_cycle_start_time_ns: Cell<i64>,
     /// The tree positions of the document's elements, see element_tree_positions.rs.
     #[gc(untraced = "the positions hold no cells")]
     element_tree_positions: ElementTreePositionsField,
@@ -1081,6 +1109,8 @@ pub struct DocumentCore {
     pub(crate) changed_by_content_blocker: Cell<bool>,
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#target-element
     target_element: NodeMember,
+    /// The node that the mouse hovers, as the boundary events of the mouse moved to it.
+    hovered_node: NodeMember,
     /// https://html.spec.whatwg.org/multipage/semantics.html#pragma-set-default-language
     pragma_set_default_language: OptionalStringField,
     /// The language the Content-Language header of the response the document was created from gave, which C++ sets as
@@ -1110,11 +1140,19 @@ pub struct DocumentCore {
     resize_observers: ForeignCellMember,
     /// https://drafts.csswg.org/css-view-transitions-1/#additions-to-document
     view_transitions: ForeignCellMember,
+    /// See Bindings/Rust/src/css/image_resources.rs.
+    css_image_resources: ForeignCellMember,
+    /// See Bindings/Rust/src/html/shared_resource_request.rs.
+    shared_resource_requests: ForeignCellMember,
+    /// See Bindings/Rust/src/svg/resource_document.rs.
+    svg_resource_documents: ForeignCellMember,
+    favicons: ForeignCellMember,
     /// https://html.spec.whatwg.org/multipage/document-sequences.html#concept-document-bc
     browsing_context: BrowsingContextMember,
     deferred_parser_start: ParserStartMember,
     parser_start_hold_cap: TimerMember,
     active_refresh_timer: TimerMember,
+    pub(crate) http_status: Cell<u16>,
     /// https://html.spec.whatwg.org/multipage/dom.html#load-timing-info
     #[gc(untraced = "the times hold no cells")]
     load_timing_info: Cell<DocumentLoadTimingInfo>,
@@ -1138,6 +1176,10 @@ pub struct DocumentCore {
     number_of_pending_style_sheet_requests: Cell<u32>,
     /// https://html.spec.whatwg.org/multipage/dom.html#render-blocking-element-set
     render_blocking_elements: NodeListField,
+    /// The elements whose animations the next style update settles, see slots::note_assigned_slot_changed().
+    elements_whose_assigned_slot_changed: NodeListField,
+    /// Those a style update in flight knows of, which the drain of its reactions settles.
+    elements_whose_assigned_slot_change_flew_past: NodeListField,
     /// The potentially named elements of the document, in tree order, see html/named_properties.rs.
     potentially_named_elements: NodeListField,
     /// The selector queries made of the document, and their results, see selector_query.rs.
@@ -1174,6 +1216,8 @@ pub struct DocumentCore {
     /// The observable array of the adopted style sheets of the document, or none where script did not ask for it, see
     /// Bindings/Rust/src/dom/adopted_style_sheets.rs.
     adopted_style_sheets: WrappableMember,
+    /// https://html.spec.whatwg.org/multipage/images.html#list-of-available-images
+    available_images: AvailableImagesField,
     /// The shadow roots of the document, see document_shadow_roots.rs.
     #[gc(untraced = "the document holds its shadow roots weakly")]
     shadow_roots: ShadowRootLists,
@@ -1222,8 +1266,25 @@ pub struct DocumentCore {
     created_for_a_history_traversal: Cell<bool>,
     window_is_taken_over_after_unload: Cell<bool>,
     needs_to_call_page_did_load: Cell<bool>,
+    /// Whether the event loop has updated the rendering of the document.
+    has_been_rendered: Cell<bool>,
+    video_frame_request_callback_identifier: Cell<u32>,
     /// Whether the document had a body element as the children of its html element last changed.
     had_body_element: Cell<bool>,
+    /// Whether a scroll container of the document snapped its scroll, so that there may be snap areas. Never cleared.
+    pub(crate) may_have_scroll_snap_areas: Cell<bool>,
+    /// Whether a layout tree was built since the document last had none.
+    pub(crate) has_paint_state: Cell<bool>,
+    /// Whether an image box of the last layout update was handed an image that was already there, so that it lays out
+    /// again.
+    pub(crate) owed_image_arrived: Cell<bool>,
+    /// The DOCUMENT_STYLE_UPDATE_* flags.
+    style_update_flags: Cell<u8>,
+    /// The viewport axes whose readers were invalidated since the last style update, as StyleEnvironmentChange.
+    invalidated_viewport_axes: Cell<u8>,
+    /// Whether the page is dark as it is, as force dark last saw it.
+    #[gc(untraced = "a darkness holds no cells")]
+    pub(crate) page_darkness: Cell<PageDarkness>,
     /// https://html.spec.whatwg.org/multipage/dom.html#concept-document-internal-ancestor-origin-objects-list
     #[gc(untraced = "an origin holds no cells")]
     pub(crate) internal_ancestor_origin_objects_list: OptionalOriginListField,
@@ -1236,6 +1297,8 @@ pub struct DocumentCore {
     /// https://html.spec.whatwg.org/multipage/browsing-the-web.html#latest-entry
     #[gc(untraced = "a session history entry holds no cells")]
     pub(crate) latest_entry: SessionHistoryEntryField,
+    #[gc(untraced)]
+    pub(super) shared_element_data: SharedElementDataField,
 }
 
 /// The number of attribute types whose changes DocumentCore counts for the collections.
@@ -1249,7 +1312,7 @@ const _: () = assert!(
 );
 // NB: The unload counter, the depth of document.write() calls, the open flags, the visibility state, the lifecycle flags
 //     and the number of things delaying the load event take what was padding.
-const _: () = assert!(size_of::<DocumentCore>() == 760);
+const _: () = assert!(size_of::<DocumentCore>() == 856);
 
 impl DocumentCore {
     pub(super) const CURRENT_SCRIPT_OFFSET: usize = core::mem::offset_of!(DocumentCore, current_script);
@@ -1280,8 +1343,9 @@ impl DocumentCore {
             style_engine_host: StyleEngineHostField::null(),
             heap: heap.expose_provenance(),
             editing: DocumentEditingField::null(),
+            animations: DocumentAnimationsField::new(),
             parser_end_state: EndStateField::null(),
-            selection: SelectionMember(WrappableMember::null()),
+            selection: InterfaceCellMember::null(),
             custom_element_registry: CustomElementRegistryMember::null(),
             focused_area: NodeMember::null(),
             sequential_focus_navigation_starting_point: NodeMember::null(),
@@ -1308,6 +1372,7 @@ impl DocumentCore {
             observes_removals: Cell::new(false),
             changed_by_content_blocker: Cell::new(false),
             target_element: NodeMember::null(),
+            hovered_node: NodeMember::null(),
             pragma_set_default_language: OptionalStringField::none(),
             http_content_language: OptionalStringField::none(),
             referrer: StringField::from_owned(ak::Utf16String::default()),
@@ -1322,10 +1387,15 @@ impl DocumentCore {
             intersection_observers: ForeignCellMember::null(),
             resize_observers: ForeignCellMember::null(),
             view_transitions: ForeignCellMember::null(),
+            css_image_resources: ForeignCellMember::null(),
+            shared_resource_requests: ForeignCellMember::null(),
+            svg_resource_documents: ForeignCellMember::null(),
+            favicons: ForeignCellMember::null(),
             browsing_context: BrowsingContextMember::null(),
             deferred_parser_start: ParserStartMember(WrappableMember::null()),
             parser_start_hold_cap: TimerMember::null(),
             active_refresh_timer: TimerMember::null(),
+            http_status: Cell::new(0),
             load_timing_info: Cell::default(),
             previous_document_unload_timing: Cell::default(),
             style_sheet_set_generation: Cell::new(0),
@@ -1336,6 +1406,8 @@ impl DocumentCore {
             number_of_things_delaying_the_load_event: Cell::new(0),
             number_of_pending_style_sheet_requests: Cell::new(0),
             render_blocking_elements: NodeListField::new(),
+            elements_whose_assigned_slot_changed: NodeListField::new(),
+            elements_whose_assigned_slot_change_flew_past: NodeListField::new(),
             potentially_named_elements: NodeListField::new(),
             selector_queries: SelectorQueryCacheField::empty(),
             highlights: DocumentHighlightsField::null(),
@@ -1351,6 +1423,7 @@ impl DocumentCore {
             has_last_modified: Cell::new(false),
             media_query_lists: WrappableMember::null(),
             adopted_style_sheets: WrappableMember::null(),
+            available_images: AvailableImagesField::null(),
             shadow_roots: ShadowRootLists::default(),
             anchor_names: AnchorNameMapField::empty(),
             subtree_insertion_scope: SubtreeInsertionScopeField::null(),
@@ -1373,12 +1446,21 @@ impl DocumentCore {
             created_for_a_history_traversal: Cell::new(false),
             window_is_taken_over_after_unload: Cell::new(false),
             needs_to_call_page_did_load: Cell::new(false),
+            has_been_rendered: Cell::new(false),
+            video_frame_request_callback_identifier: Cell::new(0),
             had_body_element: Cell::new(false),
+            style_update_flags: Cell::new(0),
+            invalidated_viewport_axes: Cell::new(0),
+            page_darkness: Cell::new(PageDarkness::Unknown),
+            may_have_scroll_snap_areas: Cell::new(false),
+            has_paint_state: Cell::new(false),
+            owed_image_arrived: Cell::new(false),
             internal_ancestor_origin_objects_list: OptionalOriginListField::default(),
             node_navigable: WeakNavigableMember::null(),
             navigable_awaiting_activation: WeakNavigableMember::null(),
             full_activity_epoch: Cell::new(0),
             latest_entry: SessionHistoryEntryField::null(),
+            shared_element_data: SharedElementDataField::default(),
         }
     }
 
@@ -1562,8 +1644,67 @@ impl DocumentCore {
         &self.opened_contents_still_loading
     }
 
+    pub(crate) fn has_been_rendered(&self) -> bool {
+        self.has_been_rendered.get()
+    }
+
     pub(crate) fn needs_to_call_page_did_load(&self) -> &Cell<bool> {
         &self.needs_to_call_page_did_load
+    }
+
+    pub(crate) fn has_completed_style_update(&self) -> bool {
+        self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_HAS_COMPLETED != 0
+    }
+
+    pub(crate) fn set_has_completed_style_update(&self) {
+        self.style_update_flags
+            .set(self.style_update_flags.get() | DOCUMENT_STYLE_UPDATE_HAS_COMPLETED);
+    }
+
+    pub(crate) fn has_flown_style_update(&self) -> bool {
+        self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_HAS_FLOWN != 0
+    }
+
+    pub(crate) fn set_has_flown_style_update(&self, value: bool) {
+        let flags = self.style_update_flags.get() & !DOCUMENT_STYLE_UPDATE_HAS_FLOWN;
+        self.style_update_flags.set(match value {
+            true => flags | DOCUMENT_STYLE_UPDATE_HAS_FLOWN,
+            false => flags,
+        });
+    }
+
+    pub(crate) fn needs_media_rule_evaluation(&self) -> bool {
+        self.style_update_flags.get() & DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION != 0
+    }
+
+    pub(crate) fn set_needs_media_rule_evaluation(&self, value: bool) {
+        let flags = self.style_update_flags.get() & !DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION;
+        self.style_update_flags.set(match value {
+            true => flags | DOCUMENT_STYLE_UPDATE_NEEDS_MEDIA_RULE_EVALUATION,
+            false => flags,
+        });
+    }
+
+    /// Has the next rendering update evaluate the media query lists and the media rules of the document.
+    pub(crate) fn set_needs_media_query_evaluation(&self) {
+        self.set_needs_media_query_list_evaluation();
+        self.set_needs_media_rule_evaluation(true);
+    }
+
+    pub(crate) fn take_needs_media_query_list_evaluation(&self) -> bool {
+        self.needs_media_query_list_evaluation.take()
+    }
+
+    pub(crate) fn invalidated_viewport_axes(&self) -> &Cell<u8> {
+        &self.invalidated_viewport_axes
+    }
+
+    pub(super) fn elements_whose_assigned_slot_changed(&self) -> &NodeListField {
+        &self.elements_whose_assigned_slot_changed
+    }
+
+    pub(super) fn elements_whose_assigned_slot_change_flew_past(&self) -> &NodeListField {
+        &self.elements_whose_assigned_slot_change_flew_past
     }
 
     pub(crate) fn had_body_element(&self) -> &Cell<bool> {
@@ -1592,6 +1733,10 @@ impl DocumentCore {
             DocumentCell::IntersectionObservers => self.intersection_observers.get(),
             DocumentCell::ResizeObservers => self.resize_observers.get(),
             DocumentCell::ViewTransitions => self.view_transitions.get(),
+            DocumentCell::CssImageResources => self.css_image_resources.get(),
+            DocumentCell::SharedResourceRequests => self.shared_resource_requests.get(),
+            DocumentCell::SvgResourceDocuments => self.svg_resource_documents.get(),
+            DocumentCell::Favicons => self.favicons.get(),
         }
     }
 
@@ -1607,6 +1752,10 @@ impl DocumentCore {
             DocumentCell::IntersectionObservers => self.intersection_observers.set(cell),
             DocumentCell::ResizeObservers => self.resize_observers.set(cell),
             DocumentCell::ViewTransitions => self.view_transitions.set(cell),
+            DocumentCell::CssImageResources => self.css_image_resources.set(cell),
+            DocumentCell::SharedResourceRequests => self.shared_resource_requests.set(cell),
+            DocumentCell::SvgResourceDocuments => self.svg_resource_documents.set(cell),
+            DocumentCell::Favicons => self.favicons.set(cell),
         }
     }
 
@@ -1630,12 +1779,20 @@ impl DocumentCore {
         self.element_tree_positions.release();
         // SAFETY: Nothing reads the editing state of a document that is being destroyed.
         unsafe { self.editing.release() };
+        // SAFETY: Nothing reads what a document that is being destroyed knows of animations. A finalizer of another
+        //         dead cell can still have done so, before the collection swept the document.
+        unsafe { self.animations.release() };
         self.parser_end_state.set(None);
         self.render_blocking_elements.free();
+        self.elements_whose_assigned_slot_changed.free();
+        self.elements_whose_assigned_slot_change_flew_past.free();
         self.potentially_named_elements.free();
         self.selector_queries.release();
+        self.shared_element_data.release(main_thread);
         // SAFETY: Nothing reads the highlights of a document that is being destroyed.
         unsafe { self.highlights.release() };
+        // SAFETY: As above.
+        unsafe { self.available_images.release() };
         // SAFETY: As above.
         unsafe { self.accessibility.release() };
         // SAFETY: As above.
@@ -1672,6 +1829,10 @@ impl DocumentCore {
         &self.highlights
     }
 
+    pub(crate) fn available_images(&self) -> &AvailableImagesField {
+        &self.available_images
+    }
+
     pub(crate) fn adopted_style_sheets(&self) -> &WrappableMember {
         &self.adopted_style_sheets
     }
@@ -1684,7 +1845,7 @@ impl DocumentCore {
 
     /// Has the next rendering update evaluate the media query lists of the document.
     #[inline(always)]
-    pub(super) fn set_needs_media_query_list_evaluation(&self) {
+    pub(crate) fn set_needs_media_query_list_evaluation(&self) {
         self.needs_media_query_list_evaluation.set(true);
     }
 
@@ -1724,12 +1885,6 @@ impl DocumentCore {
         &self.potentially_named_elements
     }
 
-    /// The cell of the selection associated with the document, whatever its browsing context.
-    #[inline(always)]
-    pub(crate) fn selection_cell(&self) -> Option<NonNull<core::ffi::c_void>> {
-        self.selection.0.get()
-    }
-
     #[inline(always)]
     pub(super) fn subtree_insertion_scope(&self) -> &SubtreeInsertionScopeField {
         &self.subtree_insertion_scope
@@ -1745,6 +1900,12 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn editing(&self) -> &DocumentEditingField {
         &self.editing
+    }
+
+    /// The field that owns what the document knows of animations.
+    #[inline(always)]
+    pub(crate) fn animations(&self) -> &DocumentAnimationsField {
+        &self.animations
     }
 
     /// The state of the steps of "the end" that run for the document.
@@ -2011,6 +2172,15 @@ impl DocumentCore {
         self.style_flags.get() & DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT != 0
     }
 
+    pub(crate) fn set_may_have_deferred_style_change_event(&self, value: bool) {
+        let flags = self.style_flags.get() & !DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT;
+        self.style_flags.set(if value {
+            flags | DOCUMENT_STYLE_MAY_HAVE_DEFERRED_STYLE_CHANGE_EVENT
+        } else {
+            flags
+        });
+    }
+
     /// Whether the boundary events of a pointer have targeted a node of the document, see
     /// DOCUMENT_STYLE_HAS_HAD_POINTER_BOUNDARY_TARGET.
     #[inline(always)]
@@ -2052,8 +2222,13 @@ impl DocumentCore {
         &self.style_scope_flags
     }
 
+    pub(crate) fn set_style_engine_host(&self, host: &'static DocumentHost) {
+        self.style_engine_host.0.set(host);
+    }
+
     pub fn style_engine_host(&self) -> Option<&DocumentHost> {
-        // SAFETY: C++ points the field at the host of the document's style engine, which lives as long as the document.
+        // SAFETY: set_style_engine_host() points the field at the host of the document's style engine, which lives as
+        //         long as the document.
         unsafe { self.style_engine_host.0.get().as_ref() }
     }
 
@@ -2082,10 +2257,34 @@ impl DocumentCore {
         (self.style_flags.get() & flags) == DOCUMENT_STYLE_NOTES_ARRIVALS_WITHOUT_WAITING_CHILDREN
     }
 
+    /// Whether the document's type is "html".
+    /// https://dom.spec.whatwg.org/#html-document
+    #[inline(always)]
+    pub fn is_html_document(&self) -> bool {
+        self.flags() & DOCUMENT_IS_HTML_DOCUMENT != 0
+    }
+
     /// Whether the document is in quirks mode, see DOCUMENT_STYLE_IN_QUIRKS_MODE.
     #[inline(always)]
     pub fn in_quirks_mode(&self) -> bool {
         self.style_flags.get() & DOCUMENT_STYLE_IN_QUIRKS_MODE != 0
+    }
+
+    /// https://dom.spec.whatwg.org/#concept-document-mode
+    pub(crate) fn mode(&self) -> QuirksMode {
+        if self.in_quirks_mode() {
+            QuirksMode::Yes
+        } else if self.has_lifecycle_flag(DocumentLifecycleFlag::InLimitedQuirksMode) {
+            QuirksMode::Limited
+        } else {
+            QuirksMode::No
+        }
+    }
+
+    /// Keeps `mode` as the mode of the document, see html::parser::set_document_mode().
+    pub(crate) fn set_mode(&self, mode: QuirksMode) {
+        self.set_rust_style_flag(DOCUMENT_STYLE_IN_QUIRKS_MODE, mode == QuirksMode::Yes);
+        self.set_lifecycle_flag(DocumentLifecycleFlag::InLimitedQuirksMode, mode == QuirksMode::Limited);
     }
 
     /// Whether the document's custom element registry is a global custom element registry.
@@ -2114,7 +2313,7 @@ impl DocumentCore {
     /// Whether the document was created for appropriate template contents, see
     /// DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS.
     #[inline(always)]
-    pub(super) fn created_for_appropriate_template_contents(&self) -> bool {
+    pub(crate) fn created_for_appropriate_template_contents(&self) -> bool {
         self.extra_flags.get() & DOCUMENT_EXTRA_CREATED_FOR_APPROPRIATE_TEMPLATE_CONTENTS != 0
     }
 
@@ -2122,6 +2321,11 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn had_user_edits(&self) -> bool {
         self.extra_flags.get() & DOCUMENT_EXTRA_HAD_USER_EDITS != 0
+    }
+
+    pub(crate) fn set_had_user_edits(&self) {
+        self.extra_flags
+            .set(self.extra_flags.get() | DOCUMENT_EXTRA_HAD_USER_EDITS);
     }
 
     /// Makes the document publish the areas of the image maps of its images again before its next hit test.
@@ -2154,6 +2358,10 @@ impl DocumentCore {
             true => flags | DOCUMENT_EXTRA_HAS_SCROLL_STATE_QUERY_CONTAINERS,
             false => flags,
         });
+    }
+
+    pub(crate) fn counter_style_scopes_need_update(&self) -> bool {
+        self.extra_flags.get() & DOCUMENT_EXTRA_COUNTER_STYLE_SCOPES_NEED_UPDATE != 0
     }
 
     pub(crate) fn set_counter_style_scopes_need_update(&self, value: bool) {
@@ -2196,6 +2404,10 @@ impl DocumentCore {
         &self.ids
     }
 
+    pub(crate) fn set_window(&self, window: EventTargetRef) {
+        self.window.0.set(Some(window));
+    }
+
     /// The document's Window, or none.
     #[inline(always)]
     pub fn window(&self) -> &WindowMember {
@@ -2224,6 +2436,19 @@ impl DocumentCore {
         self.picture_in_picture_element
             .get()
             .map(|element| unsafe { NodeRef::from_pointer(element) })
+    }
+
+    /// Increments the video frame request callback identifier of the document by one, and answers it.
+    /// https://wicg.github.io/video-rvfc/#video-frame-request-callback-identifier
+    pub(crate) fn next_video_frame_request_callback_identifier(&self) -> u32 {
+        let identifier = self.video_frame_request_callback_identifier.get().wrapping_add(1);
+        self.video_frame_request_callback_identifier.set(identifier);
+        identifier
+    }
+
+    pub(crate) fn set_picture_in_picture_element(&self, element: Option<NodeRef>) {
+        self.picture_in_picture_element
+            .set(element.map(|element| element.pointer()));
     }
 
     /// The focused area of the document, or none where its viewport is focused.
@@ -2270,6 +2495,20 @@ impl DocumentCore {
     #[inline(always)]
     pub(crate) fn set_target_element(&self, element: Option<NodeRef>) {
         self.target_element.set(element.map(NodeRef::pointer));
+    }
+
+    pub(crate) fn hovered_node(&self) -> Option<NodeRef> {
+        // SAFETY: The document keeps its hovered node alive.
+        unsafe { NodeRef::from_member(&self.hovered_node) }
+    }
+
+    /// The element that the mouse hovers.
+    pub(crate) fn hovered_element(&self) -> Option<NodeRef> {
+        self.hovered_node().and_then(hovered_element_of)
+    }
+
+    pub(crate) fn set_hovered_node(&self, node: Option<NodeRef>) {
+        self.hovered_node.set(node.map(NodeRef::pointer));
     }
 
     pub(crate) fn reset_cursor_blink_cycle(&self) {

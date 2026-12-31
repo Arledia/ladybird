@@ -8,7 +8,7 @@
 //! https://www.w3.org/TR/web-animations-1/#timelines
 
 use super::animation::{
-    AnimationHandle, AttachmentInterval, AttachmentRangeEdge, AttachmentRangeEdgeOffset, HostCellKind, WeakAnimationSet,
+    AnimationHandle, AttachmentInterval, AttachmentRangeEdge, AttachmentRangeEdgeOffset, WeakAnimationSet,
 };
 use super::snapshot::{TimelineClock, TimelineClockSource};
 use super::timeline_state::TimelineState;
@@ -17,6 +17,8 @@ use crate::css::css_enums::{direction, positioning, writing_mode};
 use crate::css::css_pixels::{CssPixelRect, CssPixels};
 use crate::css::style::tree::StyleNodeID;
 use crate::css::style_value::{RetainedStyleValueData, optional_style_values_equal};
+use crate::dom::document::is_active;
+use crate::dom::node_ref::NodeRef;
 use crate::layout::LayoutNodeArena;
 use crate::layout::node_data::{NodeKind, NodeSlotId};
 use crate::painting::paint_read::{GeometryRead, PaintRead, PaintRow};
@@ -233,7 +235,9 @@ impl ScrollerMetrics {
         reversed: bool,
         with_scroll_padding: bool,
     ) -> Option<Self> {
-        if !arena.paintable_row_is_populated(scroller) {
+        // NB: Skipped contents can still have a layout: one that a script read, or the one from before a box with
+        //     content-visibility: auto started to skip them.
+        if !arena.paintable_row_is_populated(scroller) || arena.is_in_skipped_contents(scroller) {
             return None;
         }
         // https://drafts.csswg.org/scroll-animations-1/#scroll-timelines
@@ -514,6 +518,10 @@ impl SubjectMetrics {
         scroller_box: NodeSlotId,
         scroller: &ScrollerMetrics,
     ) -> Option<Self> {
+        // A geometry read can leave skipped contents laid out. Their subjects still count as empty boxes at the
+        // start of the outermost skipping box until the contents are shown.
+        let skipping_box = arena.outermost_box_skipping_contents_around(subject);
+        let subject = skipping_box.unwrap_or(subject);
         if !arena.paintable_row_is_populated(subject) {
             return None;
         }
@@ -541,7 +549,11 @@ impl SubjectMetrics {
         .on_page();
         let vertical = scroller.is_vertical;
         let start = along(vertical, border_box.y, border_box.x);
-        let size = along(vertical, border_box.height, border_box.width);
+        let size = if skipping_box.is_some() {
+            0.0
+        } else {
+            along(vertical, border_box.height, border_box.width)
+        };
         // NB: Along a reversed axis, scrolling away from the scroll origin moves toward the physical start, so the
         //     subject is placed from the physical end of the scrollport, mirrored into the coordinates it starts in.
         let sticky = StickyAdjustments::measure(arena, subject, scroller_box, scroller, start, size);
@@ -1192,12 +1204,12 @@ impl TimelineCell {
     /// Calls `visit` with each GC cell of the host the record names: the document the timeline is associated with, and
     /// the element a scroll timeline finds its scroller from, if any, which the object script sees of the timeline
     /// visits.
-    pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>, HostCellKind)) {
+    pub(crate) fn for_each_host_cell(&self, mut visit: impl FnMut(NonNull<c_void>)) {
         let record = self.borrow();
-        visit(record.document, HostCellKind::Cell);
+        visit(record.document);
         match record.scroll().map(|scroll| scroll.source) {
-            Some(ScrollTimelineSource::Element(Some(element))) => visit(element, HostCellKind::Element),
-            Some(ScrollTimelineSource::Anonymous { target, .. }) => visit(target, HostCellKind::Element),
+            Some(ScrollTimelineSource::Element(Some(element))) => visit(element),
+            Some(ScrollTimelineSource::Anonymous { target, .. }) => visit(target),
             Some(ScrollTimelineSource::Element(None)) | None => {}
         }
     }
@@ -1205,9 +1217,9 @@ impl TimelineCell {
     /// Calls `visit` with each GC cell of the host that keeps alive what the record names: the object script sees of
     /// the timeline, or, for a timeline that has none, the cells the record names. A holder of the record the GC traces
     /// visits these.
-    pub(crate) fn for_each_holder_cell(&self, mut visit: impl FnMut(NonNull<c_void>, HostCellKind)) {
+    pub(crate) fn for_each_holder_cell(&self, mut visit: impl FnMut(NonNull<c_void>)) {
         if let Some(object_cell) = self.object_cell() {
-            visit(object_cell, HostCellKind::Cell);
+            visit(object_cell);
             return;
         }
         self.for_each_host_cell(visit);
@@ -1265,7 +1277,8 @@ impl TimelineCell {
             // https://www.w3.org/TR/web-animations-1/#document-timelines
             // A document timeline that is associated with a Document that is not an active document is also considered
             // to be inactive.
-            return !super::ffi::document_is_active(record.document);
+            // SAFETY: The timeline keeps its document alive.
+            return !cfg!(test) && !is_active(unsafe { NodeRef::from_cell_unchecked(record.document.cast()) });
         }
         false
     }

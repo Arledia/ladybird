@@ -10,14 +10,8 @@
 #include <LibWeb/CSS/ComputedValues.h>
 #include <LibWeb/CSS/InstalledStyle.h>
 #include <LibWeb/CSS/StyleComputer.h>
-#include <LibWeb/CSS/StyleScope.h>
-#include <LibWeb/CSS/StyleValues/ColorStyleValue.h>
 #include <LibWeb/CSS/StyleValues/CursorStyleValue.h>
-#include <LibWeb/CSS/StyleValues/LengthStyleValue.h>
-#include <LibWeb/CSS/StyleValues/NumberStyleValue.h>
-#include <LibWeb/CSS/StyleValues/PercentageStyleValue.h>
-#include <LibWeb/CSS/StyleValues/StyleValueList.h>
-#include <LibWeb/CSS/StyleValues/URLStyleValue.h>
+#include <LibWeb/CSS/StyleValues/RustStyleValueHandle.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/Page/Page.h>
 
@@ -62,8 +56,6 @@ static_assert(alignof(RustStyleValueHandle) == alignof(StyleValueFFI::StyleValue
 
 // The Rust border group's four leading side facts share BorderData's layout.
 static_assert(sizeof(Gfx::Color) == sizeof(u32));
-static_assert(to_underlying(ColorSyntax::Legacy) == 0);
-static_assert(to_underlying(ColorSyntax::Modern) == 1);
 static_assert(to_underlying(MixBlendMode::Normal) == 0);
 static_assert(to_underlying(Isolation::Auto) == 0);
 static_assert(sizeof(LineStyle) == sizeof(u8));
@@ -143,15 +135,11 @@ ComputedStyleRecordView::ComputedStyleRecordView(InstalledStyle style)
     }
 
     auto dependency_flags = static_cast<StyleRecordDependencyFlag>(view.dependency_flags);
-    m_values->m_depends_on_viewport_metrics = has_flag(dependency_flags, StyleRecordDependencyFlag::DependsOnViewportMetrics);
-    m_values->m_font_metrics_depend_on_viewport_metrics = has_flag(dependency_flags, StyleRecordDependencyFlag::FontMetricsDependOnViewportMetrics);
     m_values->m_in_display_none_subtree = has_flag(dependency_flags, StyleRecordDependencyFlag::InDisplayNoneSubtree);
     m_values->m_record = StyleRecordRef { view.longhand_table_record };
     if (view.animated_overlay)
         m_values->m_animated_properties = adopt_ref(*new AnimatedProperties(static_cast<ComputedValuesFFI::AnimatedOverlay const*>(view.animated_overlay)));
     if (view.animated_overlay) {
-        m_base_values->m_depends_on_viewport_metrics = m_values->m_depends_on_viewport_metrics;
-        m_base_values->m_font_metrics_depend_on_viewport_metrics = m_values->m_font_metrics_depend_on_viewport_metrics;
         m_base_values->m_in_display_none_subtree = m_values->m_in_display_none_subtree;
         m_base_values->m_record = m_values->m_record;
     }
@@ -184,13 +172,6 @@ static_assert(to_underlying(StyleGroupIndex::Count) == 22);
 static_assert(to_underlying(TransformBox::ViewBox) == 4);
 static_assert(to_underlying(TransformStyle::Flat) == 0);
 static_assert(to_underlying(BackfaceVisibility::Visible) == 0);
-static_assert(to_underlying(ColorStyleValue::ColorType::RGB) == 0);
-static_assert(to_underlying(ColorStyleValue::ColorType::HSL) == 4);
-static_assert(to_underlying(ColorStyleValue::ColorType::HWB) == 5);
-static_assert(to_underlying(ColorSyntax::Legacy) == 0);
-static_assert(to_underlying(ColorSyntax::Modern) == 1);
-static_assert(to_underlying(StyleValueList::Separator::Space) == 0);
-static_assert(to_underlying(StyleValueList::Separator::Comma) == 1);
 static_assert(to_underlying(PaintOrder::Fill) == 0);
 static_assert(to_underlying(PaintOrder::Stroke) == 1);
 static_assert(to_underlying(PaintOrder::Markers) == 2);
@@ -208,29 +189,6 @@ void ComputedValues::FontValues::for_each_font(Function<void(ComputedValuesFFI::
     });
 }
 
-FontStyleKeyword ComputedValues::FontValues::font_style_keyword() const
-{
-    if (!font_style.pointer)
-        return FontStyleKeyword::Normal;
-    return static_cast<FontStyleKeyword>(static_cast<StyleValueFFI::StyleValueData const*>(font_style.pointer)->font_style.font_style);
-}
-
-Optional<Utf16FlyString> ComputedValues::MiscInteractionValues::view_transition_name_value() const
-{
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(view_transition_name.pointer);
-    VERIFY(value);
-    if (value->tag != StyleValueFFI::StyleValueData::Tag::CustomIdent)
-        return {};
-    return css_string_from_rust(&value->custom_ident.custom_ident);
-}
-
-bool ComputedValues::MiscInteractionValues::view_transition_name_is_match_element() const
-{
-    auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(view_transition_name.pointer);
-    VERIFY(value);
-    return value->tag == StyleValueFFI::StyleValueData::Tag::Keyword && static_cast<Keyword>(value->keyword.keyword) == Keyword::MatchElement;
-}
-
 static bool is_image(StyleValueFFI::StyleValueData const* data)
 {
     VERIFY(data);
@@ -239,15 +197,15 @@ static bool is_image(StyleValueFFI::StyleValueData const* data)
         StyleValueFFI::StyleValueData::Tag::ImageSet,
         StyleValueFFI::StyleValueData::Tag::LinearGradient,
         StyleValueFFI::StyleValueData::Tag::ConicGradient,
-        StyleValueFFI::StyleValueData::Tag::RadialGradient);
+        StyleValueFFI::StyleValueData::Tag::RadialGradient,
+        StyleValueFFI::StyleValueData::Tag::ColorImage);
 }
 
 bool ComputedValues::BackgroundValues::has_background_image() const
 {
     auto const* value = static_cast<StyleValueFFI::StyleValueData const*>(background_image.pointer);
     VERIFY(value);
-    if (value->tag != StyleValueFFI::StyleValueData::Tag::ValueList
-        || value->value_list.separator != to_underlying(StyleValueList::Separator::Comma))
+    if (value->tag != StyleValueFFI::StyleValueData::Tag::ValueList)
         return is_image(value);
     for (size_t i = 0; i < value->value_list.values.length(); ++i) {
         if (is_image(static_cast<StyleValueFFI::StyleValueData const*>(value->value_list.values.pointer[i].pointer)))
@@ -297,38 +255,11 @@ NonnullRefPtr<ComputedValues const> ComputedValues::clone() const
     else
         copy->m_base_values = m_base_values;
     copy->m_animated_properties = m_animated_properties;
-    copy->m_depends_on_viewport_metrics = m_depends_on_viewport_metrics;
-    copy->m_font_metrics_depend_on_viewport_metrics = m_font_metrics_depend_on_viewport_metrics;
     copy->m_in_display_none_subtree = m_in_display_none_subtree;
     return copy;
 }
 
-RefPtr<StyleValue const> ComputedValues::style_value_from_handle(PropertyID property_id, RustStyleValueHandle const& handle) const
-{
-    if (!handle) {
-        if (m_style_value_cache)
-            m_style_value_cache->remove(property_id);
-        return nullptr;
-    }
-    if (m_style_value_cache) {
-        if (auto it = m_style_value_cache->find(property_id); it != m_style_value_cache->end() && it->value->rust_style_value_data() == handle.data())
-            return it->value;
-    }
-    auto value = StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(handle.data()));
-    if (!m_style_value_cache)
-        m_style_value_cache = make<HashMap<PropertyID, NonnullRefPtr<StyleValue const>>>();
-    m_style_value_cache->set(property_id, value);
-    return value;
-}
-
-RefPtr<StyleValue const> ComputedValues::background_color_style_value() const
-{
-    auto const& handle = m_noninherited.background->background_color_style_value;
-    static_assert(sizeof(RustStyleValueHandle) == sizeof(handle));
-    return style_value_from_handle(PropertyID::BackgroundColor, reinterpret_cast<RustStyleValueHandle const&>(handle));
-}
-
-RefPtr<StyleValue const> ComputedValues::computed_style_value(PropertyID property_id, WithAnimationsApplied with_animations_applied) const
+RustStyleValueHandle ComputedValues::computed_style_value(PropertyID property_id, WithAnimationsApplied with_animations_applied) const
 {
     if (with_animations_applied == WithAnimationsApplied::No && has_animated_values())
         return base_values().computed_style_value(property_id);
@@ -338,29 +269,22 @@ RefPtr<StyleValue const> ComputedValues::computed_style_value(PropertyID propert
 
     property_id = static_cast<PropertyID>(ComputedValuesFFI::rust_map_logical_alias_to_physical(to_underlying(property_id), to_underlying(writing_mode()), to_underlying(direction())));
 
-    if (auto inset = anchor_inset(property_id))
-        return inset;
+    if (auto const* anchor_inset = anchor_inset_handle(property_id); anchor_inset && anchor_inset->pointer)
+        return RustStyleValueHandle::retained(static_cast<StyleValueFFI::StyleValueData const*>(anchor_inset->pointer));
 
     // The animated overlay first, under the overlay read rule the Rust side implements once:
     // important base values override animated but not transitioned properties.
-    if (with_animations_applied == WithAnimationsApplied::Yes && m_animated_properties
-        && ComputedValuesFFI::rust_animated_overlay_effective_value(m_animated_properties->overlay(), to_underlying(property_id), is_property_important(property_id)))
-        return m_animated_properties->property(property_id);
+    if (with_animations_applied == WithAnimationsApplied::Yes && m_animated_properties) {
+        if (auto const* animated_value = ComputedValuesFFI::rust_animated_overlay_effective_value(m_animated_properties->overlay(), to_underlying(property_id), is_property_important(property_id)))
+            return RustStyleValueHandle::retained(animated_value);
+    }
 
     if (!m_record.get())
         return {};
     auto const* stored = ComputedValuesFFI::rust_style_record_longhand(m_record.get(), to_underlying(property_id));
     if (!stored)
         return {};
-    if (m_style_value_cache) {
-        if (auto it = m_style_value_cache->find(property_id); it != m_style_value_cache->end() && it->value->rust_style_value_data() == stored)
-            return it->value;
-    }
-    auto value = StyleValue::adopt_rust_style_value_data(StyleValueFFI::rust_style_value_retain(static_cast<StyleValueFFI::StyleValueData const*>(stored)));
-    if (!m_style_value_cache)
-        m_style_value_cache = make<HashMap<PropertyID, NonnullRefPtr<StyleValue const>>>();
-    m_style_value_cache->set(property_id, value);
-    return value;
+    return RustStyleValueHandle::retained(stored);
 }
 
 }

@@ -45,7 +45,6 @@ use crate::websocket_web_request::{
 const CONNECT_TIMEOUT_IN_SECONDS: c_long = 90;
 
 /// How long a WebSocket has to send the rest once its client can't wait for that.
-// NB: This is shorter than the time after which the UI process ends a RequestServer that has no clients.
 const FINISHING_TIME_LIMIT: Duration = Duration::from_secs(50);
 
 /// More than the pongs and the Close frame that wait to be written take up.
@@ -276,8 +275,8 @@ impl WebSocket {
         }
         // NB: libcurl sends this key instead of generating one, so that the protocol can check the server's response
         //     against it.
-        let key = websocket.protocol.borrow_mut().opening_handshake_key().to_owned();
-        curl_headers.append(format!("Sec-WebSocket-Key: {key}"));
+        let key = websocket.protocol.borrow_mut().opening_handshake_key();
+        curl_headers.append([b"Sec-WebSocket-Key: ", key.as_slice()].concat());
         for header in &headers {
             // NB: A header given here replaces the one libcurl would send, and the client must not be able to
             //     override the handshake headers.

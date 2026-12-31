@@ -10,6 +10,10 @@ mod rust_demangle;
 #[path = "../../../RustPanic.rs"]
 mod rust_panic;
 
+#[cfg(test)]
+#[path = "../../../../Tests/LibRegex/unicode_test_stubs.rs"]
+mod unicode_test_stubs;
+
 pub(crate) mod cow_column;
 pub(crate) mod cow_map;
 pub mod encoding_declaration_prescan;
@@ -35,6 +39,7 @@ use ladybird_test_links as _;
 pub(crate) use libcompositing_rust::fast_hash;
 
 pub(crate) mod animations;
+pub mod bindings_hooks;
 pub mod compositor;
 pub mod crypto;
 pub(crate) mod css;
@@ -46,6 +51,7 @@ pub mod image_decoder;
 pub(crate) mod layout;
 pub(crate) mod mathml;
 pub(crate) mod namespace;
+pub mod page;
 pub(crate) mod paint_stage;
 pub(crate) mod painting;
 pub(crate) use libweb_css_parser::platform;
@@ -56,6 +62,7 @@ pub(crate) mod stage;
 pub(crate) mod stage_thread;
 pub(crate) mod style_layout_pool;
 pub(crate) mod svg;
+pub mod thread_pool;
 pub mod translation;
 mod unicode;
 pub mod webdriver;
@@ -64,13 +71,23 @@ pub mod webdriver;
 pub use animations::animation::AnimationRecordRef;
 pub use animations::bindings_api as web_animations;
 pub use css::custom_property_registration;
-pub use css::declaration_block::{CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock};
+pub use css::declaration_block::{
+    CssomDeclarationContext, DeclarationBlock as NativeDeclarationBlock, SharedDeclarationBlock,
+};
+pub use css::descriptor_metadata::at_rule_id;
 pub use css::font_feature_values::FontFeatureValuesRuleKind;
 pub use css::media_list::{MediaList as NativeMediaList, MediaListDeleteResult, MediaQueries as NativeMediaQueries};
+/// https://drafts.csswg.org/css-values-5/#request-url-modifiers
+pub mod request_url_modifiers {
+    pub use crate::css::css_enums::{cross_origin_modifier_value, referrer_policy_modifier_value};
+    pub use crate::css::style_value::RetainedRequestUrlModifier;
+}
+pub use css::parser::syntax_parser::ParsedStyleSheet;
 pub use css::parser::syntax_parser::is_accepted_position_try_property;
 pub use css::parser::value_parser::{
     IntersectionObserverMargin, parse_an_intersection_observer_margin, serialize_intersection_observer_margins,
 };
+pub use css::property_metadata::property_id;
 pub use css::rule::cssom;
 pub use css::rule::{NativeRule, NativeRuleList, NativeRuleType, RuleInsertionResult, RuleRemovalResult};
 pub use css::style::sheet_input::media_queries_match_document;
@@ -91,9 +108,13 @@ pub mod fonts {
 }
 pub use css::style::applied_rules;
 pub use css::style::computed_style_read;
+pub use css::style::environment_changes;
 pub use css::style::scope_sheets;
+pub use css::style::sheet_imports::StyleSheetImport;
 pub use css::style::sheet_input;
-pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag};
+pub use css::style::sheet_parsing::FetchedStyleSheet;
+pub use css::style_sheet::{NativeStyleSheet, NativeStyleSheetFlag, StyleSheetSource};
+pub use html::event_loop::task::run_in_decoded_svg_document;
 
 pub use layout::bidi::BidiLine;
 pub use layout::paint_timing;
@@ -101,7 +122,7 @@ pub use layout::text_chunker::for_each_font_run;
 pub use libweb_css_parser::ua_stylesheets;
 
 pub mod typed_om {
-    pub use crate::css::table_group_builder::transform_matrix;
+    pub use crate::css::table_group_builder::{parse_a_string_into_an_abstract_matrix, transform_matrix};
     pub use crate::css::typed_om::*;
 }
 
@@ -119,8 +140,8 @@ pub use svg::animation as svg_animation;
 pub use svg::parse_svg_order;
 pub use svg::svg_length_value;
 pub use svg::svg_svg_element::{
-    current_translate_is_writable as svg_current_translate_is_writable,
-    set_current_translate as svg_set_current_translate,
+    current_scale as svg_current_scale, current_translate_is_writable as svg_current_translate_is_writable,
+    set_current_scale as svg_set_current_scale, set_current_translate as svg_set_current_translate,
 };
 pub use svg::{
     TRANSFORM_MATRIX, TRANSFORM_ROTATE, TRANSFORM_SCALE, TRANSFORM_SKEW_X, TRANSFORM_SKEW_Y, TRANSFORM_TRANSLATE,

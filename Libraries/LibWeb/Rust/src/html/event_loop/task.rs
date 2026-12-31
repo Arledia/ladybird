@@ -11,37 +11,53 @@
 
 use crate::dom::entry_node::EntryNode;
 use core::ffi::c_void;
+use core::ptr::NonNull;
 
-use crate::dom::node_ref::{NodeRef, RawNodeRef};
+use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
 use crate::stage::MainThread;
 
 unsafe extern "C" {
-    /// Queues a global task on the relevant global object of `node`.
+    fn web_html_allocate_unique_task_source() -> i32;
+    fn web_html_deallocate_unique_task_source(task_source: i32);
+    /// Queues a global task on the relevant global object of `node`, and answers the id of the task.
     ///
     /// Takes ownership of `steps` and `discard_steps`, a `Box<NodeTaskSteps>` each, where the latter may be null.
     fn web_html_queue_a_global_task(
         node: RawNodeRef,
+        other: RawNullableNodeRef,
         task_source: TaskSource,
         steps: *mut c_void,
         discard_steps: *mut c_void,
-    );
+    ) -> u64;
 
     /// Queues a task whose document is null, which passes `node` to `steps`.
     ///
     /// Takes ownership of `steps`, a `Box<NodeTaskSteps>`.
     fn web_html_queue_a_task_without_a_document(node: RawNodeRef, task_source: TaskSource, steps: *mut c_void);
 
+    /// Runs `steps` with `document` from a deferred invocation, in the scope of the image that the document is of, if any.
+    ///
+    /// Takes ownership of `steps`, a `Box<NodeTaskSteps>`.
+    fn web_html_defer_steps_of_document(document: RawNodeRef, steps: *mut c_void);
+
     /// Queues a media element task given `element`.
     ///
     /// Takes ownership of `steps`, a `Box<NodeTaskSteps>`.
     fn web_html_queue_a_media_element_task(element: RawNodeRef, retention: TaskRetention, steps: *mut c_void);
+
+    /// Runs `steps` with `context` while the decoded SVG document is the one whose window runs script.
+    fn web_html_run_in_decoded_svg_document(
+        document: *mut c_void,
+        context: *mut c_void,
+        steps: unsafe extern "C" fn(*mut c_void),
+    );
 }
 
 /// How long the event loop keeps a task whose document cannot run it.
 /// NB: The values are those of Task::Retention in HTML/EventLoop/Task.h.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum TaskRetention {
+pub enum TaskRetention {
     DroppedWithDocument,
     KeptUntilRunnable,
     KeptUntilNodeDocumentIsFullyActive,
@@ -59,11 +75,39 @@ pub enum TaskSource {
     Embed = 30,
 }
 
-// NB: The garbage collector does not trace these, so they must not capture a cell.
-type NodeTaskSteps = Box<dyn FnOnce(&mut MainThread<'_>, NodeRef)>;
+/// A task source that is unlike all others, a Task::Source that C++ allocates.
+#[repr(transparent)]
+pub struct UniqueTaskSource(i32);
 
-fn into_raw(steps: NodeTaskSteps) -> *mut c_void {
+impl UniqueTaskSource {
+    #[expect(clippy::new_without_default, reason = "each one is another task source")]
+    pub fn new() -> Self {
+        // SAFETY: The function only allocates.
+        Self(unsafe { web_html_allocate_unique_task_source() })
+    }
+
+    pub fn id(&self) -> i32 {
+        self.0
+    }
+}
+
+impl Drop for UniqueTaskSource {
+    fn drop(&mut self) {
+        // SAFETY: Only this holds the task source, which nothing uses after this.
+        unsafe { web_html_deallocate_unique_task_source(self.0) };
+    }
+}
+
+// NB: The garbage collector does not trace these, so they must not capture a cell.
+type NodeTaskSteps = Box<dyn FnOnce(&mut MainThread<'_>, NodeRef, Option<NodeRef>)>;
+
+fn into_raw(steps: impl FnOnce(&mut MainThread<'_>, NodeRef, Option<NodeRef>) + 'static) -> *mut c_void {
+    let steps: NodeTaskSteps = Box::new(steps);
     Box::into_raw(Box::new(steps)).cast()
+}
+
+fn into_raw_of_one_node(steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static) -> *mut c_void {
+    into_raw(|main_thread, node, _| steps(main_thread, node))
 }
 
 /// https://html.spec.whatwg.org/multipage/webappapis.html#queue-an-element-task
@@ -78,6 +122,27 @@ pub(crate) fn queue_an_element_task(
     queue_a_global_task(main_thread, element, task_source, steps);
 }
 
+/// Queues an element task that also passes `other` to `steps`, and answers the id of the task.
+/// https://html.spec.whatwg.org/multipage/webappapis.html#queue-an-element-task
+pub(crate) fn queue_an_element_task_with_another_node(
+    _: &mut MainThread<'_>,
+    element: NodeRef,
+    other: Option<NodeRef>,
+    task_source: TaskSource,
+    steps: impl FnOnce(&mut MainThread<'_>, NodeRef, Option<NodeRef>) + 'static,
+) -> u64 {
+    // SAFETY: The nodes are live, and C++ takes the steps.
+    unsafe {
+        web_html_queue_a_global_task(
+            element,
+            other.into(),
+            task_source,
+            into_raw(steps),
+            core::ptr::null_mut(),
+        )
+    }
+}
+
 /// https://html.spec.whatwg.org/multipage/media.html#queue-a-media-element-task
 pub(crate) fn queue_a_media_element_task(
     _: &mut MainThread<'_>,
@@ -86,7 +151,35 @@ pub(crate) fn queue_a_media_element_task(
     steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
 ) {
     // SAFETY: The element is a live media element, and C++ takes the steps.
-    unsafe { web_html_queue_a_media_element_task(element, retention, into_raw(Box::new(steps))) };
+    unsafe { web_html_queue_a_media_element_task(element, retention, into_raw_of_one_node(steps)) };
+}
+
+/// Runs `steps` while `document`, the cell of a decoded SVG document, is the document whose window runs script.
+///
+/// # Safety
+///
+/// The document must be live.
+pub unsafe fn run_in_decoded_svg_document<F: FnOnce()>(document: NonNull<c_void>, steps: F) {
+    unsafe extern "C" fn run_steps<F: FnOnce()>(context: *mut c_void) {
+        // SAFETY: The context is the steps, which outlive the call.
+        let steps = unsafe { &mut *context.cast::<Option<F>>() };
+        steps.take().expect("C++ runs the steps once")();
+    }
+    let mut context = Some(steps);
+    // SAFETY: The document is live, and the context outlives the call, which runs the steps once.
+    unsafe {
+        web_html_run_in_decoded_svg_document(document.as_ptr(), (&raw mut context).cast(), run_steps::<F>);
+    }
+}
+
+/// Runs `steps` in the scope of the image that `document` is of, if any, as a task of the document runs.
+pub(crate) fn run_in_scope_of_document(document: NodeRef, steps: impl FnOnce()) {
+    if document.document_core().is_decoded_svg() {
+        // SAFETY: The document is live.
+        unsafe { run_in_decoded_svg_document(NonNull::from(document.cell()).cast(), steps) };
+    } else {
+        steps();
+    }
 }
 
 /// Queues a global task on the relevant global object of `node`, which the task passes to `steps`.
@@ -99,7 +192,13 @@ pub(crate) fn queue_a_global_task(
 ) {
     // SAFETY: The node is live, and C++ takes the steps.
     unsafe {
-        web_html_queue_a_global_task(node, task_source, into_raw(Box::new(steps)), core::ptr::null_mut());
+        web_html_queue_a_global_task(
+            node,
+            None.into(),
+            task_source,
+            into_raw_of_one_node(steps),
+            core::ptr::null_mut(),
+        );
     }
 }
 
@@ -113,7 +212,17 @@ pub(crate) fn queue_a_task_without_a_document(
     steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
 ) {
     // SAFETY: The node is live, and C++ takes the steps.
-    unsafe { web_html_queue_a_task_without_a_document(node, task_source, into_raw(Box::new(steps))) };
+    unsafe { web_html_queue_a_task_without_a_document(node, task_source, into_raw_of_one_node(steps)) };
+}
+
+/// Runs `steps` with `document` once the current task is done, ahead of the queued tasks.
+pub(crate) fn defer_steps_of_document(
+    _: &mut MainThread<'_>,
+    document: NodeRef,
+    steps: impl FnOnce(&mut MainThread<'_>, NodeRef) + 'static,
+) {
+    // SAFETY: The document is live, and C++ takes the steps.
+    unsafe { web_html_defer_steps_of_document(document, into_raw_of_one_node(steps)) };
 }
 
 /// Runs `discard_steps` if the event loop drops the task.
@@ -128,23 +237,28 @@ pub(crate) fn queue_an_element_task_with_discard_steps(
     unsafe {
         web_html_queue_a_global_task(
             element,
+            None.into(),
             task_source,
-            into_raw(Box::new(steps)),
-            into_raw(Box::new(discard_steps)),
+            into_raw_of_one_node(steps),
+            into_raw_of_one_node(discard_steps),
         );
     }
 }
 
 /// # Safety
 ///
-/// `node` must be a live node, `steps` must be steps that web_html_queue_a_global_task() was given, which this
+/// The nodes must be live, `steps` must be steps that web_html_queue_a_global_task() was given, which this
 /// takes ownership of, and the call must be made on the main thread.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn rust_html_run_node_task_steps(node: EntryNode<'_>, steps: *mut c_void) {
+pub unsafe extern "C" fn rust_html_run_node_task_steps(
+    node: EntryNode<'_>,
+    other: RawNullableNodeRef,
+    steps: *mut c_void,
+) {
     let (mut main_thread, node) = node.enter();
     // SAFETY: Guaranteed by the caller.
     let steps = unsafe { Box::from_raw(steps.cast::<NodeTaskSteps>()) };
-    steps(&mut main_thread, node);
+    steps(&mut main_thread, node, other.into());
 }
 
 /// # Safety

@@ -51,7 +51,6 @@ class Page;
 class PageClient;
 class Resource;
 class ResourceLoader;
-class XMLParser;
 
 enum class InvalidateDisplayList;
 enum class TraversalDecision;
@@ -74,15 +73,6 @@ namespace Web::Painting {
 
 class BackingStore;
 enum class PaintCommandCacheMode : u8;
-
-}
-
-namespace Web::Animations {
-
-class Animatable;
-class AnimationRef;
-class EffectRef;
-class TimelineView;
 
 }
 
@@ -175,35 +165,15 @@ class SubtleCrypto;
 
 namespace Web::CSS {
 
-enum class ElementBoxKind : u8;
-
 class CustomPropertyData;
-class ColorStyleValue;
 class ComputedValues;
 class ComputedStyleRecordView;
-class CSSStyleProperties;
-class RustDeclarationBlock;
-class StyleSheetState;
 class CursorStyleValue;
 class Display;
-class KeywordStyleValue;
-class Length;
-class LengthStyleValue;
-class NumberStyleValue;
-class Percentage;
-class PercentageStyleValue;
 class PropertyNameAndID;
 class StyleComputer;
-class StyleScope;
-class StyleSheetImport;
-class StyleValue;
-class StyleValueList;
-class URL;
 
-enum class Keyword : u16;
-enum class LayoutTreeRebuildRoot : u8;
 enum class PropertyID : u16;
-enum class ValueType : u8;
 
 enum class AbsoluteSize : u8;
 enum class AnchorSize : u8;
@@ -215,7 +185,6 @@ enum class Axis : u8;
 enum class CommonLigValue : u8;
 enum class ContextualAltValue : u8;
 enum class CounterStyleSystem : u8;
-enum class CrossOriginModifierValue : u8;
 enum class Direction : u8;
 enum class DiscretionaryLigValue : u8;
 enum class DisplayBox : u8;
@@ -242,11 +211,11 @@ enum class NumericFractionValue : u8;
 enum class PaintOrder : u8;
 enum class PositionEdge : u8;
 enum class RadialExtent : u8;
-enum class ReferrerPolicyModifierValue : u8;
 enum class RelativeSize : u8;
 enum class Repetition : u8;
 enum class RoundingStrategy : u8;
 enum class Scroller : u8;
+enum class SerializationMode : u8;
 enum class StepPosition : u8;
 enum class StrokeLinecap : u8;
 enum class StrokeLinejoin : u8;
@@ -258,12 +227,11 @@ enum class TextUnderlinePositionVertical : u8;
 enum class TransitionBehavior : u8;
 enum class WritingMode : u8;
 
+class RustStyleValueHandle;
 struct ColorResolutionStyle;
-struct RequiredInvalidationAfterStyleChange;
 struct StyleProperty;
 
 using PaintOrderList = Array<PaintOrder, 3>;
-using StyleValueVector = Vector<ValueComparingNonnullRefPtr<StyleValue const>>;
 
 }
 
@@ -271,15 +239,6 @@ namespace Web::CSS::Parser::ValueParserFFI {
 
 struct DeclarationBlock;
 struct MediaFeatureEnvironment;
-
-}
-
-namespace Web::CSS::Parser {
-
-class Parser;
-class RustSyntaxHandle;
-
-struct ParsingParams;
 
 }
 
@@ -303,32 +262,24 @@ class Attr;
 class CDATASection;
 class CharacterData;
 class Comment;
-class CommitMessages;
 class Document;
 class DocumentFragment;
-class DocumentLoadEventDelayer;
 class DocumentObserver;
 class DocumentType;
-class DOMTokenList;
 class Element;
 class Event;
 class EventHandler;
 class EventTarget;
-class HTMLCollection;
 class NamedNodeMap;
 class Node;
 class NodeIdentity;
-class NodeList;
 class ParentNode;
-class Position;
 class ProcessingInstruction;
 class Range;
 class ShadowRoot;
-class StaticRange;
 class Text;
 class XMLDocument;
 
-enum class QuirksMode;
 enum class StyleEnvironmentChange : u8;
 using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 
@@ -337,12 +288,6 @@ using UpdateLayoutReason = RustFFI::UpdateLayoutReason;
 namespace Web::Editing {
 
 enum class HistoryAction : u8;
-
-}
-
-namespace Web::EventTiming {
-
-class PerformanceEventTiming;
 
 }
 
@@ -425,20 +370,15 @@ namespace Web::HTML {
 enum class CheckIfUnloadingIsCanceledResult;
 enum class HoverUpdatePoint : u8;
 
-class AudioTrack;
-class AudioTrackList;
-class AutoplaySettings;
 class BrowsingContext;
 class CheckUnloadingCanceledState;
 class ClassicScript;
-class CustomElementDefinition;
 class CustomElementRegistry;
 class DecodedImageData;
 class DedicatedWorkerThreadLink;
 class DocumentState;
 class DOMStringList;
 class EventLoop;
-class Favicon;
 class FormAssociatedTextControlElement;
 class History;
 class HistoryExecutor;
@@ -520,7 +460,6 @@ class ImageBitmap;
 class LocalNavigable;
 class LocalTraversableNavigable;
 class Location;
-class MediaError;
 class MessagePort;
 class Navigable;
 class NavigableContainer;
@@ -530,18 +469,10 @@ class NavigationObserver;
 class OffscreenCanvas;
 class RemoteNavigable;
 class RemoteWindow;
-class ScriptCompilation;
 class ScriptRegistry;
 class SessionHistoryEntry;
-class SharedResourceRequest;
 class SharedWorkerGlobalScope;
 class Storage;
-class TextTrack;
-class TextTrackList;
-class TimeRanges;
-class VideoTrack;
-class VideoTrackList;
-class VisibilityStateEntry;
 class Window;
 class WindowEnvironmentSettingsObject;
 class WindowProxy;
@@ -580,12 +511,6 @@ class Performance;
 
 }
 
-namespace Web::IntersectionObserver {
-
-class IntersectionObserver;
-
-}
-
 namespace Web::Layout::RustFFI {
 
 struct BegunRead;
@@ -612,13 +537,6 @@ class MathMLMspaceElement;
 
 }
 
-namespace Web::MediaSession {
-
-class MediaMetadata;
-class MediaSession;
-
-}
-
 namespace Web::MediaSourceExtensions {
 
 class MediaSource;
@@ -637,7 +555,6 @@ class PerformanceNavigationTiming;
 
 namespace Web::NotificationsAPI {
 
-class Notification;
 struct NotificationData;
 
 }
@@ -654,13 +571,6 @@ class PerformanceEntry;
 
 }
 
-namespace Web::PictureInPicture {
-
-class PictureInPictureController;
-class PictureInPictureWindow;
-
-}
-
 namespace Web::Platform {
 
 class Timer;
@@ -674,12 +584,6 @@ namespace Web::ReferrerPolicy {
 namespace Web::ResourceTiming {
 
 class PerformanceResourceTiming;
-
-}
-
-namespace Web::Selection {
-
-class Selection;
 
 }
 
@@ -736,7 +640,6 @@ class SVGGElement;
 class SVGGeometryElement;
 class SVGGraphicsElement;
 class SVGImageElement;
-class SVGLength;
 class SVGLineElement;
 class SVGMaskElement;
 class SVGMetadataElement;
@@ -746,7 +649,6 @@ class SVGPatternElement;
 class SVGPolygonElement;
 class SVGPolylineElement;
 class SVGRectElement;
-class SVGResourceDocument;
 class SVGScriptElement;
 class SVGSetElement;
 class SVGSVGElement;
@@ -760,7 +662,6 @@ class SVGViewElement;
 
 namespace Web::UIEvents {
 
-struct MouseEventData;
 class UIEvent;
 
 }

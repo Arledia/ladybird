@@ -18,8 +18,10 @@
 use crate::dom::entry_node::EntryNode;
 use crate::dom::entry_node::LentNode;
 use smallvec::SmallVec;
+use std::rc::Rc;
 
 use super::attributes::copy_attributes;
+use super::document::{create_document, set_document_origin};
 use super::element_core::ELEMENT_USES_DOCUMENT_GLOBAL_CUSTOM_ELEMENT_REGISTRY;
 use super::element_factory::ElementRegistry;
 use super::element_factory::create_an_element;
@@ -27,11 +29,12 @@ use super::element_factory::create_an_uncustomized_element;
 use super::element_steps;
 use super::hooks;
 use super::hooks::HookException;
-use super::node_core::NodeType;
+use super::inline_style::clone_inline_style;
+use super::node_class::NodeClassId;
+use super::node_core::{DOCUMENT_IS_HTML_DOCUMENT, DocumentLoadingFlag, NodeType};
 use super::node_objects;
 use super::node_ref::NodeRef;
 use super::node_ref::NullableNodeRef;
-use super::node_ref::RawNodeRef;
 use super::node_ref::RawNullableNodeRef;
 use super::pre_insert::PreInsertValidity;
 use super::pre_insert::pre_insert;
@@ -54,17 +57,12 @@ use crate::html::custom_element_registry::is_a_global_custom_element_registry;
 use crate::html::custom_element_registry::is_value;
 use crate::html::custom_element_registry::keep_custom_element_registry_null;
 use crate::html::custom_element_registry::look_up_a_custom_element_registry;
+use crate::html::custom_element_registry::set_custom_element_registry_of_document;
 use crate::html::custom_element_registry::set_keep_custom_element_registry_null;
 use crate::html::html_or_svg_element;
+use crate::html::parser::set_document_mode;
 use crate::namespace;
 use crate::stage::MainThread;
-
-unsafe extern "C" {
-    /// A new document that implements the same interfaces as `node`, a document, and has what cloning it copies.
-    fn web_dom_document_clone_single_document(document: RawNodeRef, node: RawNodeRef) -> RawNullableNodeRef;
-    /// Has `copy`, whose attributes are those of `node`, take the inline style declarations of `node`.
-    fn web_dom_element_clone_inline_style(node: RawNodeRef, copy: RawNodeRef);
-}
 
 /// Whether the children of `node`, which is cloned with the fallback registry of the scope where
 /// `uses_fallback_registry` says so, are cloned with it too, as childFallbackRegistry of step 5 says.
@@ -169,17 +167,53 @@ fn clone_single_element(
 
 /// The copy of a single node `node`, a document, given `document`.
 /// https://dom.spec.whatwg.org/#clone-a-single-node
-fn clone_single_document(_: &mut MainThread<'_>, document: NodeRef, node: NodeRef) -> NodeRef {
-    // SAFETY: The documents are live.
-    let copy: Option<NodeRef> = unsafe { web_dom_document_clone_single_document(document, node) }.into();
-    copy.expect("a document was made")
+fn clone_single_document(main_thread: &mut MainThread<'_>, document: NodeRef, node: NodeRef) -> NodeRef {
+    // 3. Otherwise, if node is a document, set copy to the result of creating a document that implements the same
+    //    interfaces as node, given document’s relevant realm.
+    let source = node.document_core();
+    let is_html_document = source.is_html_document();
+    let class_id = match is_html_document {
+        true => NodeClassId::HTMLDocument,
+        false => NodeClassId::XMLDocument,
+    };
+    let copy = create_document(main_thread, document, class_id, &source.url.get());
+
+    // 5.1. Set copy’s encoding, content type, URL, origin, type, mode, and allow declarative shadow roots, to those of
+    //      node.
+    let core = copy.document_core();
+    if let Some(encoding) = source.encoding() {
+        core.set_encoding(encoding.to_utf16_string());
+    }
+    core.set_content_type(source.content_type().to_fly_string());
+    set_document_origin(main_thread, copy, source.origin.get());
+    if is_html_document {
+        core.add_flags(DOCUMENT_IS_HTML_DOCUMENT);
+    }
+    set_document_mode(main_thread, copy, source.mode());
+    core.set_loading_flag(
+        DocumentLoadingFlag::AllowDeclarativeShadowRoots,
+        source.has_loading_flag(DocumentLoadingFlag::AllowDeclarativeShadowRoots),
+    );
+
+    // 5.2. Set copy’s base URL override to the result of running node’s get the base URL.
+    core.base_url_override
+        .set(Some(Rc::new(node.document_object().base_url())));
+
+    // 5.3. If node's custom element registry's is scoped is true, then set copy's custom element registry to node's
+    //      custom element registry.
+    if let Some(registry) = CustomElementRegistry::of_document(node)
+        && registry.is_scoped()
+    {
+        set_custom_element_registry_of_document(copy, Some(registry));
+    }
+    copy
 }
 
 /// What every step of one clone works with: the slot of the DOMException a step throws, the fallback
 /// registry, and the document it clones into.
 pub(crate) struct Cloning<'a> {
     pub(super) exception: &'a mut HookException,
-    pub(super) fallback_registry: RawCustomElementRegistry,
+    pub(super) fallback_registry: Option<CustomElementRegistry>,
     pub(super) document: NodeRef,
 }
 
@@ -188,7 +222,7 @@ impl<'a> Cloning<'a> {
     pub(crate) fn new(exception: &'a mut HookException, document: NodeRef) -> Self {
         Self {
             exception,
-            fallback_registry: RawCustomElementRegistry::null(),
+            fallback_registry: None,
             document,
         }
     }
@@ -207,12 +241,7 @@ impl Cloning<'_> {
 
     /// The fallback registry a copy is made with, which is null where `uses_fallback_registry` says so.
     fn fallback_registry(&self, uses_fallback_registry: bool) -> Option<CustomElementRegistry> {
-        // SAFETY: The caller of the clone keeps the fallback registry alive.
-        if uses_fallback_registry {
-            unsafe { self.fallback_registry.get() }
-        } else {
-            None
-        }
+        self.fallback_registry.filter(|_| uses_fallback_registry)
     }
 }
 
@@ -316,8 +345,7 @@ fn clone_and_append(
         // INTEROP: The copy takes the inline style declarations of node instead of having Content Security Policy
         //          check the style attribute it was given again, so that styles set through CSSOM survive cloning.
         if may_have_inline_style_or_nonce {
-            // SAFETY: The elements are live.
-            unsafe { web_dom_element_clone_inline_style(node, copy) };
+            clone_inline_style(main_thread, node, copy);
         }
 
         // https://dom.spec.whatwg.org/#concept-node-clone
@@ -563,6 +591,8 @@ pub unsafe extern "C" fn rust_dom_clone_a_node(
     let document = document.hold(&main_thread);
     // SAFETY: The list lives for the call, and only this code uses it.
     let mut copies = unsafe { RootedNodes::from_core(copies) };
+    // SAFETY: Guaranteed by the caller.
+    let fallback_registry = unsafe { fallback_registry.get() };
     match clone_a_node(
         &mut main_thread,
         &mut Cloning {
@@ -573,7 +603,7 @@ pub unsafe extern "C" fn rust_dom_clone_a_node(
         node,
         subtree,
         parent.into(),
-        !fallback_registry.is_null(),
+        fallback_registry.is_some(),
         &mut copies,
     ) {
         Ok(node_copy) => {

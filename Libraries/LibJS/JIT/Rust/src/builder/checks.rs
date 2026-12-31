@@ -119,6 +119,9 @@ impl<'a> GraphBuilder<'a, '_> {
             Instruction::IteratorClose { .. } => self.build_iterator_close(instruction),
             Instruction::GetGlobal { .. } => self.build_get_global(instruction),
             Instruction::SetGlobal { .. } => self.build_set_global(instruction),
+            Instruction::ExpRhsInt32 { dst, lhs, rhs, .. } => {
+                self.build_exp_rhs_int32(instruction, info, dst, lhs, rhs)
+            }
             _ => match super::speculation::Operation::of(instruction) {
                 Some(operation) => self.build_operation(instruction, info, operation),
                 None => unreachable!("{} is not built expanded", instruction.opcode().name()),
@@ -347,6 +350,17 @@ impl<'a> GraphBuilder<'a, '_> {
         slow_paths.cold.push(cold);
         self.block = hot;
         self.refine(condition, continue_when, inputs)
+    }
+
+    /// A missing element is absent only when the prototype chain supplies no indexed properties.
+    pub(super) fn branch_unless_plain_array_prototype_chain(
+        &mut self,
+        slow_paths: &mut SlowPaths<'a>,
+        address: NodeId,
+    ) {
+        self.embed(self.runtime.array_prototype);
+        self.embed(self.runtime.object_prototype);
+        self.branch_to_slow_path(slow_paths, BranchCondition::PlainArrayPrototypeChain, &[address], true);
     }
 
     /// `branch_to_slow_path()` unless `object` is an object with elements of

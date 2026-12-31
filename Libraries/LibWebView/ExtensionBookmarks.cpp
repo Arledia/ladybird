@@ -40,7 +40,7 @@ static JsonObject bookmark_json(BookmarkItem const& item, BookmarkPosition const
     return object;
 }
 
-String bookmark_change_json(BookmarkChange const& change)
+static String bookmark_change_json(BookmarkChange const& change)
 {
     using Kind = BookmarkChange::Kind;
     auto const& item = change.item;
@@ -71,6 +71,19 @@ String bookmark_change_json(BookmarkChange const& change)
         break;
     }
     return object.serialized();
+}
+
+void for_each_bookmark_change(BookmarkChange const& change, Function<void(String const&)> const& report)
+{
+    report(bookmark_change_json(change));
+
+    // Import and Bookmark All Tabs create whole folders. Removing a folder reports only the folder.
+    auto const& item = change.item;
+    if (change.kind != BookmarkChange::Kind::Created || !item.is_folder())
+        return;
+    auto const& children = item.folder().children;
+    for (size_t i = 0; i < children.size(); ++i)
+        for_each_bookmark_change({ BookmarkChange::Kind::Created, children[i], { item.id, i } }, report);
 }
 
 static ErrorOr<JsonObject, String> edited_item(BookmarkStore const& store, StringView id)
@@ -122,7 +135,8 @@ static ErrorOr<JsonObject, String> update_bookmark(BookmarkStore& store, JsonObj
         updated.folder().title = title;
         if (!store.can_replace_item(updated, FFI::MAX_TREE_JSON_LENGTH))
             return "Bookmark tree is too large"_string;
-        store.edit_folder(id, move(title), now);
+        if (!store.edit_folder(id, move(title), {}, now))
+            return "Could not save bookmarks"_string;
     } else {
         auto const& bookmark = item->bookmark();
         auto url = bookmark.url;
@@ -142,7 +156,8 @@ static ErrorOr<JsonObject, String> update_bookmark(BookmarkStore& store, JsonObj
         }
         if (!store.can_replace_item(updated, FFI::MAX_TREE_JSON_LENGTH))
             return "Bookmark tree is too large"_string;
-        store.edit_bookmark(id, move(url), move(title), {}, false, now);
+        if (!store.edit_bookmark(id, move(url), move(title), {}, false, {}, now))
+            return "Could not save bookmarks"_string;
     }
     return edited_item(store, id);
 }
@@ -180,14 +195,8 @@ static ErrorOr<JsonObject, String> move_bookmark(BookmarkStore& store, JsonObjec
     return edited_item(store, id);
 }
 
-static ErrorOr<JsonObject, String> apply_edit(BookmarkStore& store, JsonObject const& edit)
+static ErrorOr<JsonObject, String> create_bookmark(BookmarkStore& store, JsonObject const& edit)
 {
-    if (edit.get_string("operation"sv) == "move"sv)
-        return move_bookmark(store, edit);
-    if (edit.get_string("operation"sv) == "update"sv)
-        return update_bookmark(store, edit);
-    if (edit.get_string("operation"sv) != "create"sv)
-        return "Unknown bookmark operation"_string;
     // The parent could have disappeared by the time the UI gets the request. Do not fall back to the toolbar.
     auto parent = edit.get_string("parentId"sv);
     if (parent.has_value() && parent->is_empty())
@@ -217,10 +226,35 @@ static ErrorOr<JsonObject, String> apply_edit(BookmarkStore& store, JsonObject c
     } else {
         item.data = BookmarkItem::Folder { .title = move(title), .children = {} };
     }
-    auto id = store.try_insert_item(move(item), parent, index, FFI::MAX_TREE_JSON_LENGTH);
+    bool limit_exceeded = false;
+    auto id = store.try_insert_item(move(item), parent, index, FFI::MAX_TREE_JSON_LENGTH, &limit_exceeded);
     if (!id.has_value())
-        return "Bookmark store limit exceeded"_string;
+        return limit_exceeded ? "Bookmark store limit exceeded"_string : "Could not save bookmarks"_string;
     return edited_item(store, *id);
+}
+
+static ErrorOr<JsonObject, String> apply_edit(BookmarkStore& store, JsonObject const& edit)
+{
+    auto operation = edit.get_string("operation"sv).value_or({});
+    if (operation == "create"sv)
+        return create_bookmark(store, edit);
+    if (operation == "update"sv)
+        return update_bookmark(store, edit);
+    if (operation == "move"sv)
+        return move_bookmark(store, edit);
+    if (operation == "remove"sv || operation == "removeTree"sv) {
+        auto id = edit.get_string("id"sv).value_or({});
+        auto item = store.find_item_by_id(id);
+        if (!item.has_value())
+            return "Bookmark not found"_string;
+        if (operation == "remove"sv && item->is_folder() && !item->folder().children.is_empty())
+            return "Cannot remove a non-empty bookmark folder"_string;
+        bool size_limit_exceeded = false;
+        if (!store.remove_item(id, FFI::MAX_TREE_JSON_LENGTH, &size_limit_exceeded))
+            return size_limit_exceeded ? "Bookmark tree is too large"_string : "Could not save bookmarks"_string;
+        return JsonObject {};
+    }
+    return "Unknown bookmark operation"_string;
 }
 
 String edit_bookmarks(BookmarkStore& store, String const& edit_json)

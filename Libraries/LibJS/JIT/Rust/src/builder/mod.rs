@@ -668,6 +668,8 @@ struct GraphBuilder<'a, 'z> {
     /// The functions among the constants that calls may inline, by value:
     /// their indices in `Snapshot::executables`.
     inlinable_functions: ZoneMap<'a, u64, u32>,
+    /// Stable shapes of object constants, by their tagged bits.
+    constant_shapes: ZoneMap<'a, u64, CellId>,
     /// The functions among the constants that calls may call directly, by
     /// value.
     direct_call_functions: ZoneMap<'a, u64, crate::snapshot::DirectCallTarget>,
@@ -748,6 +750,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             build_osr_entries,
             intrinsics: ZoneMap::new_in(work),
             inlinable_functions: ZoneMap::new_in(work),
+            constant_shapes: ZoneMap::new_in(work),
             direct_call_functions: ZoneMap::new_in(work),
             has_instance: ZoneMap::new_in(work),
             constant_storage_owners: ZoneMap::new_in(work),
@@ -1154,6 +1157,7 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             if !compile_without_feedback
                 && !self.instruction_has_run(decoded)
                 && !self.is_builtin_counter_update(&decoded.instruction)
+                && !self.continues_int32_switch(block_index, instruction_index)
             {
                 if self.may_speculate(ExitKind::NoFeedback) {
                     let frame_state = self.eager_frame_state();
@@ -1469,6 +1473,35 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
             .copied()
     }
 
+    /// Whether the instruction, the first of `block`, only tests an int32 for another constant after the only block before
+    /// it found that it does not equal one, like the tests of a `switch` do. Such a test needs no feedback. Where no
+    /// value got that far yet, exiting there would discard the code once for almost every case that comes up later.
+    fn continues_int32_switch(&self, block: BlockIndex, instruction_index: usize) -> bool {
+        let blocks = &self.function.cfg.blocks;
+        let tested_value = |block: BlockIndex| match self.function.instructions[blocks[block].instructions.end - 1] {
+            DecodedInstruction {
+                instruction: Instruction::JumpStrictlyEqualsRhsInt32 { lhs, false_target, .. },
+                ..
+            } => Some((lhs, false_target)),
+            _ => None,
+        };
+        let [predecessor] = blocks[block].predecessors.as_slice() else {
+            return false;
+        };
+        if blocks[block].instructions != (instruction_index..instruction_index + 1) {
+            return false;
+        }
+        let Some((value, _)) = tested_value(block) else {
+            return false;
+        };
+        tested_value(*predecessor) == Some((value, Label(self.function.pc)))
+            && self
+                .function
+                .layout
+                .tracked_index(value)
+                .is_some_and(|slot| self.int32_value_of(self.frame.slots[slot].node).is_some())
+    }
+
     /// Whether this instruction of the function being walked ever ran.
     fn instruction_has_run(&self, instruction: &DecodedInstruction) -> bool {
         if self.function.index == 0
@@ -1704,8 +1737,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
                 self.build_tag_branch(BranchCondition::Undefined, condition, true_target, false_target)?;
                 return Ok(Some(Flow::Ended));
             }
-            Instruction::Not { dst, src } => self.build_truthiness_value(dst, src, true)?,
-            Instruction::ToBoolean { dst, value } => self.build_truthiness_value(dst, value, false)?,
+            Instruction::Not { dst, src } => return self.build_truthiness_value(dst, src, true).map(Some),
+            Instruction::ToBoolean { dst, value } => return self.build_truthiness_value(dst, value, false).map(Some),
             Instruction::StrictlyEquals { .. }
             | Instruction::StrictlyInequals { .. }
             | Instruction::StrictlyEqualsRhsInt32 { .. }
@@ -2209,9 +2242,48 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         )
     }
 
-    /// Stores the truthiness of `src` (negated if `negate`) as a boolean
-    /// value into `dst`, with a truthiness branch and a phi of constants.
-    fn build_truthiness_value(&mut self, dst: Operand, src: Operand, negate: bool) -> Result<(), CompileFailure> {
+    /// The two targets if the next instruction in this block consumes
+    /// `dst` in a truthiness test. Loop back edges need a CheckInterrupt
+    /// with the value of `dst` in its frame state, so leave those alone.
+    fn following_truthiness_branch(&mut self, dst: Operand) -> Option<(Label, Label)> {
+        let index = self.function.instruction_index + 1;
+        let next = self.function.instructions.get(index)?;
+        let fallthrough = Label(next.next_pc());
+        let targets = match next.instruction {
+            Instruction::JumpTrue { condition, target } if condition == dst => (target, fallthrough),
+            Instruction::JumpFalse { condition, target } if condition == dst => (fallthrough, target),
+            _ => return None,
+        };
+        // Argument slots can also be observed through the arguments object.
+        let block = self.function.cfg.block_for_pc(self.function.pc)?;
+        if dst.raw() >= self.function.layout.registers_and_locals_count
+            || !self.function.cfg.blocks[block].instructions.contains(&index)
+            || !self.instruction_has_run(next)
+        {
+            return None;
+        }
+        let live = self.live_out(index);
+        let dies = !live.contains(dst.raw() as usize);
+        self.release_slot_set(live);
+        dies.then_some(targets)
+    }
+
+    /// Branches on `src` directly where only the next jump needs the
+    /// boolean. Otherwise stores the truthiness of `src` (negated if
+    /// `negate`) as a boolean value into `dst`, with a truthiness branch
+    /// and a phi of constants.
+    fn build_truthiness_value(&mut self, dst: Operand, src: Operand, negate: bool) -> Result<Flow, CompileFailure> {
+        if let Some((if_true, if_false)) = self.following_truthiness_branch(dst) {
+            let (if_true, if_false) = if negate {
+                (if_false, if_true)
+            } else {
+                (if_true, if_false)
+            };
+            let if_true = self.block_for_label(if_true)?;
+            let if_false = self.block_for_label(if_false)?;
+            self.build_truthiness_branch(src, if_true, if_false)?;
+            return Ok(Flow::Ended);
+        }
         let value = self.read(src)?;
         let source = self.block;
         let frame = self.frame.clone();
@@ -2240,7 +2312,8 @@ impl<'a, 'z> GraphBuilder<'a, 'z> {
         let truthy = self.constant(truthy);
         let falsy = self.constant(falsy);
         let result = self.add_phi(&[truthy, falsy, truthy, falsy]);
-        self.write(dst, result)
+        self.write(dst, result)?;
+        Ok(Flow::Continue)
     }
 
     /// Builds an instruction as a generic node: write back every slot it may

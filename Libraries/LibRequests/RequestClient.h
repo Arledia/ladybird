@@ -65,7 +65,7 @@ public:
     bool stop_request(Badge<Request>, Request&, StopReason);
     void release_request_transfer_lease(Badge<Request>, Request&, RequestTransferLeaseKey);
     void release_request_transfer_lease(RequestTransferLeaseKey);
-    void ensure_connection(URL::URL const&, RequestServer::CacheLevel);
+    void ensure_connection(URL::URL const&, RequestServer::CacheLevel, HTTP::Cookie::IncludeCredentials = HTTP::Cookie::IncludeCredentials::Yes);
     // Calls back with no addresses when the lookup fails or a proxy is configured.
     // Looks up the addresses of the host, and the name that its aliases lead to, which is the host itself without any.
     enum class HostCacheUse : u8 {
@@ -96,11 +96,15 @@ public:
 
     // Stores the data in the HTTP cache, and returns it mapped read-only from the cache's file, or nothing when it wasn't stored.
 
+    bool has_unfinished_requests() const;
+
     Function<void()> on_request_server_died;
+    Function<void()> on_request_ended;
 
 private:
     virtual void die() override;
 
+    void did_end_request();
     void update_count_with_unfinished_websockets();
 
     // RequestServer has no room for more than this from the WebSockets of a client that finishes.
@@ -124,6 +128,8 @@ private:
     virtual void websocket_closed(u64 websocket_id, u16, ByteString, bool) override;
     virtual void websocket_ready_state_changed(u64 websocket_id, u32 ready_state) override;
     virtual void websocket_subprotocol(u64 websocket_id, ByteString subprotocol) override;
+
+    NonnullRefPtr<Request> register_request(u64 request_id, Optional<RequestTransferLeaseKey>);
 
     HashMap<u64, RefPtr<Request>> m_requests;
     u64 m_next_request_id { 0 };

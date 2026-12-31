@@ -31,10 +31,9 @@ use crate::dom::element_core::INPUT_TYPE_STATE_NUMBER;
 use crate::dom::element_core::INPUT_TYPE_STATE_RADIO_BUTTON;
 use crate::dom::element_core::INPUT_TYPE_STATE_RANGE;
 use crate::dom::element_core::INPUT_TYPE_STATE_RESET_BUTTON;
+use crate::dom::element_kind_facts::HTML_ELEMENT_CATEGORIES;
 use crate::dom::element_kind_facts::HTML_ELEMENT_IS_SUBMITTABLE;
-use crate::dom::element_kind_facts::ladybird_html_element_categories;
 use crate::dom::hooks;
-use crate::dom::hooks::FormStep;
 use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_ref::NodeRef;
@@ -313,7 +312,7 @@ pub(crate) fn validity_flags(main_thread: &mut MainThread<'_>, element: NodeRef,
 pub(crate) fn is_candidate_for_constraint_validation(main_thread: &MainThread<'_>, element: NodeRef) -> bool {
     // A submittable element is a candidate for constraint validation except when a condition has barred the element
     // from constraint validation.
-    if ladybird_html_element_categories[element.class_id().index()] & HTML_ELEMENT_IS_SUBMITTABLE == 0
+    if HTML_ELEMENT_CATEGORIES[element.class_id().index()] & HTML_ELEMENT_IS_SUBMITTABLE == 0
         && !is_form_associated_custom_element(element)
     {
         return false;
@@ -541,7 +540,7 @@ pub(crate) fn report_validity_steps(main_thread: &mut MainThread<'_>, element: N
         //    element to the user's attention. User agents may report more than one constraint violation, if element
         //    suffers from multiple problems at once.
         if report {
-            hooks::form_step(main_thread, element, FormStep::ShowValidationMessage, None);
+            hooks::show_validation_message(main_thread, element);
         }
 
         // 3. Return false.

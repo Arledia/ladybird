@@ -118,15 +118,18 @@ pub struct ExecutableSnapshot {
     /// `FunctionFrameFields`), if known, for code that pushes frames of it.
     /// For index 0, those of the compiled function.
     pub function_fields: Option<FunctionFrameFields>,
-    /// The `[[Environment]]` of `function`, which stays the same for the
-    /// function's lifetime. Inlining candidates need no function
-    /// environment, so it is the lexical and variable environment of their
-    /// frames.
-    pub environment: Option<CellId>,
+    /// The `[[PrivateEnvironment]]` of an ECMAScript inlining candidate.
+    /// Like `function_fields.environment`, it is fixed for that function,
+    /// but other closures of the same executable can have a different one.
+    pub private_environment: Option<CellId>,
     /// Object values of captured bindings at compile time. Each load must
     /// check the value before using it as a constant, since bindings and
     /// the environments of other closures sharing the executable may differ.
     pub captured_bindings: List<(EnvironmentCoordinate, GlobalValueSnapshot)>,
+    /// The captured bindings that keep the value they had at compile time,
+    /// in all frames of the executable. None of them is in
+    /// `captured_bindings`.
+    pub final_bindings: List<FinalBindingSnapshot>,
     /// What the imports that the `GetImport` instructions read give, as far as it is known.
     pub imports: List<ImportSnapshot>,
     /// What the exports give that `GetById` instructions read from imported module namespace objects.
@@ -265,6 +268,22 @@ pub enum ModuleBindingSnapshot {
     },
 }
 
+/// A captured binding that keeps its value while the dependencies
+/// `OnlyClosure(shared_data)` and `CapturedBindingUnassigned { environment,
+/// index }` hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FinalBindingSnapshot {
+    pub coordinate: EnvironmentCoordinate,
+    pub value: GlobalValueSnapshot,
+    /// The shared data of the function whose frames find the binding at
+    /// `coordinate`.
+    pub shared_data: CellId,
+    /// The environment the binding is in.
+    pub environment: CellId,
+    /// Whether the binding can never be assigned.
+    pub is_immutable: bool,
+}
+
 /// The value of a global variable when the snapshot was taken.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GlobalValueSnapshot {
@@ -276,6 +295,8 @@ pub struct GlobalValueSnapshot {
     /// Whether the value is an object of the class of plain objects, whose only own string-keyed properties are those
     /// of its shape. The class of an object never changes.
     pub is_plain_object: bool,
+    /// The object's shape, if the code may depend on it staying stable.
+    pub stable_shape: Option<CellId>,
     /// Which intrinsic the value is, if it is one the compiler knows.
     pub intrinsic: Option<Intrinsic>,
     /// The snapshot executable of the value, if it is a function whose
@@ -782,8 +803,7 @@ pub enum PropertyCacheKind {
     Monomorphic,
     /// Up to four shapes, most recently used first.
     Polymorphic,
-    /// Too many shapes. `entries` holds only the most recently used one, or
-    /// none for a keyed access that saw too many keys to cache at all.
+    /// Too many shapes or keys. The site keeps only its most recent entry.
     Megamorphic,
 }
 
@@ -1057,31 +1077,22 @@ intrinsics! {
     /// `Array.prototype.push`.
     ArrayPrototypePush;
     /// `Array.prototype.includes`.
-    // NB: The helpers decline for receivers that are neither empty arrays nor simple packed arrays, whose
-    //     elements a search may read through getters and proxies.
-    ArrayPrototypeIncludes: helper(Value; [Value, Int32 { absent: Some(0) }] => Value, reads(ELEMENTS_AND_COUNTS));
+    // NB: Searching an array with holes also depends on the prototypes having no indexed properties.
+    ArrayPrototypeIncludes: helper(Value; [Value, Int32 { absent: Some(0) }] => Value, reads(SHAPES | ELEMENTS_AND_COUNTS));
     /// `Array.prototype.indexOf`.
     ArrayPrototypeIndexOf: like(ArrayPrototypeIncludes);
     /// `Array.prototype.join`.
-    // NB: The helper declines for receivers that are neither empty nor simple packed arrays, for elements
-    //     whose ToString may run code or throw, for separators that are neither undefined nor strings, and
-    //     for results longer than a string can be.
-    ArrayPrototypeJoin: helper(Value; [OptionalValue] => Value, reads(ELEMENTS_AND_COUNTS));
+    // NB: The helper checks that reading and converting the elements runs no code.
+    ArrayPrototypeJoin: helper(Value; [OptionalValue] => Value, reads(NAMED | ELEMENTS_AND_COUNTS));
     /// `Array.prototype.pop`.
     ArrayPrototypePop;
     /// `Array.prototype.shift`.
     ArrayPrototypeShift: helper(Value; [] => Value, reads(ELEMENTS_AND_COUNTS | SHAPES), writes(ELEMENTS_AND_COUNTS));
     /// `Array.prototype.slice`.
-    // NB: The helper declines for receivers that are no simple
-    //     packed arrays, whose elements a slice may read through
-    //     getters and proxies, and where the realm does not know
-    //     yet that ArraySpeciesCreate makes a plain array, which the
-    //     builtin finds out. Holey arrays, arrays with named
-    //     properties like an own constructor and other objects take
-    //     the slow path before the call. An end of i32::MAX is the
-    //     length of every array it takes, as an absent end is.
+    // NB: The helper checks the array shape, storage and species. It declines for
+    //     lengths above i32::MAX, which stands for an absent end.
     ArrayPrototypeSlice: helper(
-        PackedArrayWithoutNamedProperties; [START, Int32 { absent: Some(i32::MAX) }] => Value,
+        Value; [START, Int32 { absent: Some(i32::MAX) }] => Value,
         reads(NAMED | ELEMENTS_AND_COUNTS),
     );
     /// `Array.prototype.splice`.
@@ -1095,9 +1106,8 @@ intrinsics! {
         facts(extra_arguments_are_observable),
     );
     /// `Array.prototype.reverse`.
-    // NB: The helper declines for receivers that are no simple packed or empty arrays, whose Gets, Sets and
-    //     Deletes of elements may be observable or throw. It reverses the elements in place.
-    ArrayPrototypeReverse: helper(PackedElements; [] => Value, reads(ELEMENTS_AND_COUNTS), writes(ELEMENTS));
+    // NB: The helper reverses the elements in place if all reads, writes and deletes are unobservable.
+    ArrayPrototypeReverse: helper(Value; [] => Value, reads(SHAPES | ELEMENTS_AND_COUNTS), writes(ELEMENTS));
     /// `ArraySpeciesCreate(originalArray, length)` of the builtins written
     /// in JavaScript, like `Array.prototype.map`.
     // NB: The helper asks whether @@species is unchanged. The first
@@ -1826,8 +1836,6 @@ impl From<HelperOperand> for crate::code::Repr {
             | HelperOperand::OptionalValue
             | HelperOperand::String
             | HelperOperand::Primitive
-            | HelperOperand::PackedElements
-            | HelperOperand::PackedArrayWithoutNamedProperties
             | HelperOperand::Values => Self::Tagged,
             HelperOperand::Int32 { .. } => Self::Int32,
         }
@@ -1966,11 +1974,6 @@ pub struct RuntimeInfo {
     /// `function` makes it, or the empty value if that function is of
     /// another realm.
     pub to_object: u64,
-    /// `void libjs_jit_remember_vm_cache_get(VM*, u64 base, PropertyLookupCache*,
-    /// u64 name)`: copies the entry of the VM's keyed property lookup cache
-    /// that a megamorphic named get of `base` found after missing
-    /// the tables of its cache into those tables, or 0.
-    pub remember_vm_cache_get: u64,
     /// `u64 libjs_jit_array_create(VM*, u32 length, u64 function)`:
     /// ArrayCreate(length) as the builtin `function` (the Array constructor)
     /// makes it, or the empty value if that function is of another realm.
@@ -2045,9 +2048,8 @@ pub struct RuntimeInfo {
     /// The address of the stub that exits dump the registers with (see `codegen::generate_register_dump_stub()`), or 0
     /// if they do that themselves.
     pub register_dump_stub: u64,
-    /// The address of the stub that grows the named property storage of objects (see
-    /// `codegen::generate_storage_growth_stub()`), or 0 if JIT code leaves that to the runtime.
-    pub storage_growth_stub: u64,
+    /// Grows named storage to fit the new shape and returns its address.
+    pub grow_named_storage: u64,
     /// `i64 asm_helper_handle_raw_native_exception(VM*, u64 exception)`: unwinds
     /// the frame of a raw native function that threw, and returns a slow
     /// path control word for the exception.
@@ -2076,11 +2078,11 @@ pub struct RuntimeInfo {
     pub inlined_raw_native_exception: u64,
     /// `u64 libjs_jit_array_push(Array*, u64 value)`: appends `value` to the
     /// array, which `Array.prototype.push` would append it to without any
-    /// observable step, growing its packed elements, and returns the new
+    /// observable step, growing its elements, and returns the new
     /// length as a value.
     pub array_push: u64,
     /// `u64 (VM*, u64 receiver, i32 start, i32 delete_count, Value* items,
-    /// u32 item_count)`: splices a plain packed array without running code,
+    /// u32 item_count)`: splices a plain dense array without running code,
     /// or returns the empty value without observable effects.
     pub array_splice: u64,
     /// Like `array_splice`, but returns undefined instead of an array of the
@@ -2616,7 +2618,8 @@ pub struct RuntimeOffsets {
     pub ecmascript_function_flag_has_rare_data: u32,
 }
 
-/// How much one compile job inlines, in bytecode instructions of the callees.
+/// How much one compile job inlines, in bytecode instructions of the callees,
+/// where `bytecode::InliningCost` counts them for the maximum and the budget.
 /// The default inlines nothing.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct InliningLimits {
@@ -2784,6 +2787,7 @@ rows! {
     proxy_gets: ProxyGetSnapshot,
     keyed_feedback: KeyedFeedbackSnapshot,
     captured_bindings: (EnvironmentCoordinate, GlobalValueSnapshot),
+    final_bindings: FinalBindingSnapshot,
     imports: ImportSnapshot,
     namespace_exports: NamespaceExportSnapshot,
     object_shape_caches: Option<ShapeSnapshot>,
@@ -3080,12 +3084,6 @@ pub struct RuntimeLayout {
     pub named_properties_capacity: i32,
     /// `Shape::property_count` (u32).
     pub shape_property_count: u32,
-    /// `Shape::flags` (u8).
-    pub shape_flags: u32,
-    /// The flag of shapes whose objects are known to outgrow their named property storage.
-    pub shape_flag_objects_outgrow_storage: u8,
-    /// How many more properties named property storage has room for where it grows to such a shape.
-    pub room_for_more_properties: u8,
     /// `TypedArrayBase::cached_data_offset` (u64): the offset of the
     /// element data in the primitive storage cage, or
     /// `typed_array_cached_data_offset_invalid`.
@@ -3221,8 +3219,6 @@ pub struct RuntimeLayout {
     pub array_iterator_index: u32,
     /// `ArrayIterator::iteration_kind` (u8): `[[ArrayLikeIterationKind]]`.
     pub array_iterator_kind: u32,
-    /// The `[[ArrayLikeIterationKind]]` of iterators over values.
-    pub array_iterator_kind_value: u8,
     /// The class (pointer) of `ProxyObject`s, which has no subclasses.
     pub proxy_object_class: u64,
     /// `ProxyObject::target` and `ProxyObject::handler` (compressed cell
@@ -3336,23 +3332,15 @@ pub struct RuntimeLayout {
     /// `ObjectMethods::eligible_for_own_property_enumeration_fast_path`,
     /// which is null for objects that always are eligible.
     pub object_methods_property_enumeration_check: u32,
-    /// The entries of the VM's keyed property lookup cache, which remembers
-    /// lookups of names on shapes for keyed accesses whose own caches do not
-    /// have them, or 0 if JIT code does not look in it. The primary slot
-    /// uses the top `keyed_lookup_cache_index_bits` bits of the product of
-    /// the hash multiplier and the shape address XORed with both halves of
-    /// the fly string identity. Each pair is aligned to twice the entry size,
-    /// so XORing the slot address with the entry size selects the other slot.
+    /// The VM's shared lookup cache for named and keyed accesses, or 0
+    /// if JIT code does not probe it. See
+    /// `libjs_abi::keyed_property_cache` for the two hashes of a shape and name.
     pub keyed_lookup_cache_entries: u64,
-    /// The entries of the VM's keyed property store cache, laid out and
-    /// found like those of its keyed property lookup cache, whose
-    /// `ChangeOwnProperty` entries remember the writable own data properties
-    /// that string-keyed stores change, or 0 if JIT code does not look in it.
+    /// The VM's shared store cache, laid out and probed like the lookup
+    /// cache. It records additions and changes to writable data properties.
     pub keyed_store_cache_entries: u64,
-    pub keyed_lookup_cache_index_bits: u32,
-    /// The offset in an entry of its name identity (word). The other parts of
-    /// the entries of the keyed caches are where those of a
-    /// `PropertyLookupCache::Entry` are.
+    /// The offset of the name in a shared entry. Its other fields have
+    /// the same offsets as in a `PropertyLookupCacheEntry`.
     pub keyed_lookup_cache_name: u32,
     /// The tag bits of `PropertyLookupCache::data` of a polymorphic cache,
     /// whose entries follow its most recently used one.
@@ -3366,31 +3354,4 @@ pub struct RuntimeLayout {
     /// `PropertyLookupCache::Entry::new_shape` (cell pointer): the shape an
     /// `AddOwnProperty` entry transitions to.
     pub property_lookup_cache_entry_new_shape: u32,
-    /// The tag of `PropertyLookupCache::data` for `MegamorphicData`.
-    pub property_lookup_cache_megamorphic_tag: u64,
-    /// `PropertyLookupCache::MegamorphicData::primary_entries` (entries).
-    pub property_lookup_cache_megamorphic_primary_entries: u32,
-    /// `PropertyLookupCache::MegamorphicData::secondary_entries` (entries).
-    pub property_lookup_cache_megamorphic_secondary_entries: u32,
-    /// `PropertyLookupCache::MegamorphicData::vm_cache_lessons` (u32): how
-    /// many entries compiled code copied into the tables from the VM's keyed
-    /// property lookup cache.
-    pub property_lookup_cache_megamorphic_vm_cache_lessons: u32,
-    /// `MAX_MEGAMORPHIC_VM_CACHE_LESSONS`: how many such entries a cache
-    /// takes.
-    pub property_lookup_cache_megamorphic_max_vm_cache_lessons: u32,
-    /// `PropertyLookupCache::megamorphic_index_bits`: the size of both
-    /// megamorphic tables is two to this power.
-    pub property_lookup_cache_megamorphic_index_bits: u32,
-    /// `PropertyLookupCache::megamorphic_hash_multiplier`: the hash of an
-    /// entry is the low 32 bits of `shape ^ key` times this (in 32 bits),
-    /// its primary index the top `index_bits` bits of that and its
-    /// secondary index the next ones.
-    pub property_lookup_cache_megamorphic_hash_multiplier: u32,
-    /// `u64 asm_try_get_by_id_cache(u64 base, PropertyLookupCache*)`: the value of the
-    /// property from any entry of the cache, or the empty value.
-    pub try_get_by_id_cache: u64,
-    /// `i64 asm_try_put_by_id_cache(VM*, u32 pc, Op::PutById const*, Op::PutById::Values&)`:
-    /// stores through any entry of the running executable's cache, returning 0 if it did.
-    pub try_put_by_id_cache: u64,
 }

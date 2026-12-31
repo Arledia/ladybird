@@ -38,7 +38,6 @@ class Document;
 
 namespace Web::CSS {
 
-class StyleScope;
 enum class UserSelect : u8;
 
 }
@@ -137,7 +136,6 @@ public:
 
     bool is_svg_element() const { return fast_is<SVG::SVGElement>(); }
     bool is_svg_style_element() const { return fast_is<SVG::SVGStyleElement>(); }
-    bool is_svg_geometry_element() const { return fast_is<SVG::SVGGeometryElement>(); }
     bool is_mathml_anchor_element() const { return fast_is<MathML::MathMLAnchorElement>(); }
 
     // NOTE: This is intended for the JS bindings.
@@ -149,7 +147,6 @@ public:
 
     bool in_editable_subtree() const { return m_core.flags & RustFFI::NODE_IN_EDITABLE_SUBTREE; }
 
-    bool is_html_element() const { return fast_is<HTML::HTMLElement>(); }
     bool is_html_html_element() const { return fast_is<HTML::HTMLHtmlElement>(); }
     bool is_html_anchor_element() const { return fast_is<HTML::HTMLAnchorElement>(); }
     bool is_html_area_element() const { return fast_is<HTML::HTMLAreaElement>(); }
@@ -180,8 +177,6 @@ public:
         DOCUMENT_POSITION_CONTAINED_BY = 16,
         DOCUMENT_POSITION_IMPLEMENTATION_SPECIFIC = 32,
     };
-
-    u16 compare_document_position(GC::Ptr<Node> other);
 
     bool is_before(Node const&) const;
 
@@ -214,7 +209,6 @@ public:
     //         Every bump takes a stamp no other tree has had, so a version remembered from one tree is never
     //         mistaken for the version of another.
     u64 dom_tree_version() const;
-    u64 character_data_version() const;
     void bump_dom_tree_version();
 
     GC::Ptr<Document> owner_document() const;
@@ -258,8 +252,6 @@ public:
     GC::Ptr<Element> parent_element();
     GC::Ptr<Element const> parent_element() const;
 
-    virtual void adopted_from(Document&) { }
-
     Layout::Node const* layout_node(Layout::BegunRead const& read) const;
     Layout::Node* layout_node(Layout::BegunRead const& read);
 
@@ -280,8 +272,6 @@ public:
     // Queues `marks` for the node's box, which the render state finds as it applies them: the marks may be made beside a
     // frame in flight, which holds the boxes.
     void mark_box(Layout::RustFFI::FfiBoxMarks);
-    // The facts about this node that a box built for it paints (inertness, editability, and so on) may have changed.
-    void publish_dom_paint_facts();
     void set_needs_layout_update(RustFFI::LayoutUpdateReason);
 
     // Does what a removal does to the layout nodes of this subtree that stay until the parent's layout is rebuilt,
@@ -290,15 +280,12 @@ public:
     // The layout tree update marks live in the layout arena, keyed by the node's identity in the style mirror. A node
     // the style mirror has not named holds none.
     [[nodiscard]] bool needs_layout_tree_update() const;
-    void set_needs_layout_tree_update(RustFFI::LayoutTreeUpdateReason);
 
     // The number of animations associated with this node's shadow-including inclusive subtree. A
     // synchronous read of layout geometry has to catch up the style of a throttled animation that
     // could change what it sees, and this count answers "there is none in here" for a whole subtree
     // at once, so a read far away from the page's animations never looks at an animation.
     [[nodiscard]] u32 associated_animation_count_in_subtree() const { return m_associated_animation_count_in_subtree; }
-
-    CSS::StyleScope style_scope() const;
 
     // Whether the node is of class T, or of a class that descends from it, which its class id tells. See
     // DOM/NodeClassId.h.
@@ -356,8 +343,6 @@ public:
     Optional<Utf16String> locate_a_namespace(Optional<Utf16View> prefix) const;
     bool is_default_namespace(Optional<Utf16View> namespace_) const;
 
-    bool is_inert() const;
-
     GC::Ptr<ShadowRoot> containing_shadow_root();
     GC::Ptr<ShadowRoot const> containing_shadow_root() const
     {
@@ -382,8 +367,8 @@ protected:
         //     Rust/src/dom/rare_extras.rs.
         RustFFI::RareExtrasField rust_extras {};
 
-        GC::Member<NodeList> child_nodes;
-        GC::Member<HTMLCollection> children;
+        GC::Member<Bindings::RustInterfaceCell> child_nodes;
+        GC::Member<Bindings::RustInterfaceCell> children;
     };
 
     explicit Node(VtableProbe);
@@ -486,29 +471,11 @@ static_assert(offsetof(TailPaddingProbe, after) == sizeof(TailPaddingProbeBase))
 }
 #endif
 
-// Constructs the payload of a node whose prefix libweb_rust made, with the id of its class (see DOM/NodeClassId.h), and
-// works out for DOM/NodeClassSteps.cpp which steps its class has (see Rust/src/dom/node_class.rs), which the class's
-// overrides decide. Every cell class befriends it, so it can name the overrides a class keeps private.
+// Constructs the payload of a node whose prefix libweb_rust made, with the id of its class (see DOM/NodeClassId.h).
+// Every cell class befriends it, so it can name the overrides a class keeps private.
 template<typename T>
 requires(IsBaseOf<Web::DOM::Node, T>)
 struct CellConstructionHook<T> {
-    // The RustFFI::NODE_CLASS_HAS_* bits of T.
-    static constexpr u16 node_class_steps()
-    {
-        using namespace Web;
-        using namespace Web::DOM::RustFFI;
-        using DOM::Node;
-        // NB: libweb_rust adds the steps of a form-associated element to those of each form-associated class.
-        u16 steps = 0;
-        if constexpr (IsBaseOf<DOM::Element, T>) {
-            if (!IsSame<decltype(&T::box_kind), CSS::ElementBoxKind (DOM::Element::*)() const>)
-                steps |= NODE_CLASS_HAS_BOX_KIND;
-        }
-        if (!IsSame<decltype(&T::adopted_from), void (Node::*)(DOM::Document&)>)
-            steps |= NODE_CLASS_HAS_ADOPTING_STEPS;
-        return steps;
-    }
-
     // Whether T adds nothing to L, the class whose prefix lays it out, that C++ runs as it makes, traces, clones,
     // finalizes or measures a node: no member, and no override of the functions that do so. libweb_rust can then make
     // a node of T as one of L, see Rust/src/dom/element_objects.rs. Every cell class befriends this, so the check can
@@ -560,7 +527,7 @@ struct CellConstructionHook<T> {
     static T& construct_payload_over(Web::DOM::Node& node, Web::DOM::RustMadePrefix prefix, Args&&... args)
     {
         static_assert(T::cell_kind_for_class == CellKind::Other, "libweb_rust makes a node a cell of GC::CellKind::Other");
-        // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeClassSteps.cpp
+        // NB: libweb_rust wrote the id of T's class into the prefix, see NodeClassTraits<T>::id. DOM/NodeObjects.cpp
         //     checks that DOM/NodeClasses.json has T under the class it derives from.
         static_assert(Web::DOM::HasNodeClassId<T>, "DOM/NodeClasses.json must list every class of nodes");
         DeferGC defer_gc { node.heap() };

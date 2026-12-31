@@ -17,6 +17,7 @@
 //! through hooks.
 
 use crate::dom::entry_node::EntryNode;
+use crate::html::media_controls;
 use core::cell::OnceCell;
 use core::cell::UnsafeCell;
 
@@ -29,8 +30,6 @@ use super::dispatch::EVENT_INIT_COMPOSED;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN;
 use super::element_core::ELEMENT_EXTRA_FULLSCREEN_WEBKIT_REQUEST;
 use super::hooks;
-use super::hooks::FullscreenNode;
-use super::hooks::FullscreenStep;
 use super::node::NodeCell;
 use super::node_ref::NodeRef;
 use super::node_ref::RawNullableNodeRef;
@@ -41,13 +40,16 @@ use super::slots::NodeListField;
 use super::strings::units_equal_ascii;
 use super::top_layer;
 use super::tree::for_each_shadow_including_inclusive_descendant;
-use crate::css::style::bridge::FfiStateFact;
 use crate::css::style::dom_inputs::record_element_state_changed;
+use crate::css::style::input_types::StateFact;
 use crate::dom::document::is_fully_active;
 use crate::dom::node_class::NodeClassId;
 use crate::html::dialog;
 use crate::html::iframe;
+use crate::html::media_controls::is_picture_in_picture_element;
+use crate::html::navigable_container::{container_of_node_navigable, top_level_document};
 use crate::html::popover;
+use crate::page;
 use crate::stage::MainThread;
 
 /// How fullscreen was requested, laid out as C++'s Fullscreen::RequestType.
@@ -128,17 +130,29 @@ pub(crate) fn fullscreen_flag(element: NodeRef) -> bool {
     has_flag(element, ELEMENT_EXTRA_FULLSCREEN)
 }
 
-/// Sets or unsets the fullscreen flag of `element`, and has C++ respond where that changes.
+/// Sets or unsets the fullscreen flag of `element`.
 fn set_fullscreen_flag(main_thread: &mut MainThread<'_>, element: NodeRef, value: bool) {
     if fullscreen_flag(element) == value {
         return;
     }
     set_flag(element, ELEMENT_EXTRA_FULLSCREEN, value);
-    record_element_state_changed(element, FfiStateFact::Fullscreen, value);
+    record_element_state_changed(element, StateFact::Fullscreen, value);
     // NB: A fullscreen element is modal, as a dialog shown as modal is.
     let is_modal_dialog = element.class_id().is_a(NodeClassId::HTMLDialogElement) && dialog::is_modal(element);
-    record_element_state_changed(element, FfiStateFact::Modal, value || is_modal_dialog);
-    hooks::fullscreen_step(main_thread, element, FullscreenStep::FullscreenFlagChanged, value);
+    record_element_state_changed(element, StateFact::Modal, value || is_modal_dialog);
+    // https://w3c.github.io/picture-in-picture/#fullscreen
+    // It is RECOMMENDED that when a Picture-in-Picture element's fullscreen flag is set, the user agent runs these
+    // steps:
+    // AD-HOC: These steps are from the overhaul proposed in https://github.com/w3c/picture-in-picture/pull/260.
+    if value && is_picture_in_picture_element(element) {
+        // 1. Let doc be the Picture-in-Picture element's node document.
+        // 2. Enqueue the following steps to doc's picture-in-picture parallel queue:
+        //    1. Run the exit Picture-in-Picture algorithm given doc and null.
+        (page::hooks().exit_picture_in_picture)(element.document().cell());
+    }
+    if element.class_id().is_a(NodeClassId::HTMLMediaElement) {
+        media_controls::fullscreen_flag_changed(main_thread, element);
+    }
 }
 
 /// The request type of the request that made `element` fullscreen.
@@ -277,7 +291,7 @@ fn append_pending_fullscreen_event(
     events.elements.push(element);
     // SAFETY: Nothing borrows the kinds across a call out of this module.
     unsafe { &mut *events.kinds.get() }.push((event_type, request_type));
-    hooks::fullscreen_step(main_thread, document, FullscreenStep::RequestRenderingUpdate, false);
+    hooks::request_rendering_update(main_thread, document);
 }
 
 /// https://fullscreen.spec.whatwg.org/#run-the-fullscreen-steps
@@ -364,8 +378,7 @@ fn collect_documents_to_unfullscreen(
         // 4. Let container be lastDoc’s node navigable’s container.
         // NB: The spec doesn't first check if `node navigable` is null.
         // 5. If container is null, then break.
-        let Some(container) = hooks::fullscreen_node(main_thread, last_doc, FullscreenNode::ContainerOfNodeNavigable)
-        else {
+        let Some(container) = container_of_node_navigable(last_doc) else {
             break;
         };
 
@@ -399,7 +412,7 @@ fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef
     // 5. Let topLevelDoc be doc’s node navigable’s top-level traversable’s active document.
     // NB: Another process can hold the top-level traversable, and its document is not among the ones collected here.
     //     The steps that need it run there, once this exit reaches it through the containers above this document.
-    let top_level_doc = hooks::fullscreen_node(main_thread, document, FullscreenNode::TopLevelDocument);
+    let top_level_doc = top_level_document(document);
 
     // 6. If topLevelDoc is in docs, and it is a simple fullscreen document, then set doc to topLevelDoc and resize to
     //    true.
@@ -441,7 +454,18 @@ fn run_exit_fullscreen_steps(main_thread: &mut MainThread<'_>, document: NodeRef
 /// https://fullscreen.spec.whatwg.org/#exit-fullscreen
 fn exit_fullscreen_without_promise(main_thread: &mut MainThread<'_>, document: NodeRef) {
     if let Some((doc, resize)) = run_exit_fullscreen_steps(main_thread, document) {
-        hooks::run_remaining_exit_fullscreen_steps(main_thread, doc, resize);
+        (page::hooks().run_remaining_exit_fullscreen_steps)(doc.cell(), resize);
+    }
+}
+
+/// Makes `element` fullscreen, or exits fullscreen if it is the fullscreen element of its document, as the user asked
+/// for it.
+pub(crate) fn toggle_fullscreen(main_thread: &mut MainThread<'_>, element: NodeRef) {
+    let document = element.document();
+    if fullscreen_element(document) == Some(element) {
+        exit_fullscreen_without_promise(main_thread, document);
+    } else {
+        (page::hooks().request_fullscreen)(element.cell());
     }
 }
 
@@ -458,6 +482,20 @@ fn fully_exit_fullscreen(main_thread: &mut MainThread<'_>, document: NodeRef) {
 
     // 3. Exit fullscreen document.
     exit_fullscreen_without_promise(main_thread, document);
+}
+
+/// https://fullscreen.spec.whatwg.org/#fully-exit-fullscreen
+pub fn fully_exit_fullscreen_of_document(cx: impl OnMainThread, document: &NodeCell) {
+    let (mut main_thread, document) = main_thread_and_node(cx, document);
+    fully_exit_fullscreen(&mut main_thread, document);
+}
+
+/// Fully exits fullscreen the node document of `element` if the element is its fullscreen element.
+pub fn fully_exit_fullscreen_of_element(cx: impl OnMainThread, element: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    if fullscreen_element(element.document()) == Some(element) {
+        fully_exit_fullscreen(&mut main_thread, element.document());
+    }
 }
 
 /// The fullscreen part of the removing steps of `removed_node`, an element.
@@ -505,6 +543,17 @@ pub(super) fn removing_steps(main_thread: &mut MainThread<'_>, removed_node: Nod
             }
         });
     }
+}
+
+/// See [`toggle_fullscreen`].
+pub fn toggle_fullscreen_of(cx: impl OnMainThread, element: &NodeCell) {
+    let (mut main_thread, element) = main_thread_and_node(cx, element);
+    toggle_fullscreen(&mut main_thread, element);
+}
+
+/// https://fullscreen.spec.whatwg.org/#fullscreen-flag
+pub fn is_fullscreen(cx: impl OnMainThread, element: &NodeCell) -> bool {
+    fullscreen_flag(node(cx, element))
 }
 
 /// Whether fullscreen can be requested for the element, as far as its type goes.
@@ -562,11 +611,7 @@ pub fn fullscreen_element_and_its_containers(
             //     1. Let last be the last item of fullscreenElements.
             //     2. Let container be last's node navigable's container.
             //     3. If container is null, then break.
-            while let Some(container) = hooks::fullscreen_node(
-                &mut main_thread,
-                last.document(),
-                FullscreenNode::ContainerOfNodeNavigable,
-            ) {
+            while let Some(container) = container_of_node_navigable(last.document()) {
                 // 4. Append container to fullscreenElements.
                 fullscreen_elements.push(container);
                 last = container;

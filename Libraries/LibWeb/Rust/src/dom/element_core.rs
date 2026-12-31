@@ -41,7 +41,7 @@ use super::strings::StringField;
 use super::strings::raw_strings_equal;
 use super::strings::string_hash;
 use super::trace::ForeignCellMember;
-use super::trace::WrappableMember;
+use super::trace::InterfaceObjectMember;
 use crate::css::declaration_block::DeclarationBlock;
 use crate::css::style::pipeline::Record;
 use crate::stage::MainThread;
@@ -1459,7 +1459,7 @@ pub(crate) const ELEMENT_STATE_PROXIMITY_TO_THE_VIEWPORT_IS_DETERMINED: u8 = 1 <
 /// Whether the element is close to the viewport, where its proximity to the viewport is determined.
 pub(crate) const ELEMENT_STATE_IS_CLOSE_TO_THE_VIEWPORT: u8 = 1 << 6;
 /// https://drafts.csswg.org/css-view-transitions-1/#captured-in-a-view-transition
-pub(crate) const ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION: u8 = 1 << 7;
+pub const ELEMENT_STATE_CAPTURED_IN_A_VIEW_TRANSITION: u8 = 1 << 7;
 
 /// The type attribute states of an input element that Rust tells apart, as the class state of the element, numbered
 /// as C++'s HTML::HTMLInputElement::TypeAttributeState numbers them.
@@ -1575,7 +1575,7 @@ pub struct ElementCore {
     html_element_state: Cell<u8>,
     /// The CSSOM object of the declarations of the element's style attribute, from the first time it is asked for.
     /// https://drafts.csswg.org/cssom/#dom-elementcssinlinestyle-style
-    inline_style: CssStylePropertiesMember,
+    inline_style: InterfaceCellMember,
     /// The cached language of the element, see language.rs.
     lang_value: OptionalStringField,
     /// The style C++ installed for the element last.
@@ -1585,9 +1585,8 @@ pub struct ElementCore {
     animation_subtree_style_generation: Cell<u64>,
 }
 
-// NB: C++ sees these as GC::Members of the object they hold, see build.rs.
-type CssStylePropertiesMember = WrappableMember;
-type InterfaceCellMember = WrappableMember;
+// NB: C++ sees this as a GC::Member of the object it holds, see build.rs.
+type InterfaceCellMember = InterfaceObjectMember;
 
 /// What the element's latest style computation read, and what style computations read of the element.
 pub const ELEMENT_STYLE_USES_ATTR_CSS_FUNCTION: u16 = 1 << 0;
@@ -1703,7 +1702,7 @@ impl ElementCore {
             style_flags: Cell::new(0),
             custom_element_state: Cell::new(CUSTOM_ELEMENT_STATE_UNDEFINED),
             html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
-            inline_style: WrappableMember::null(),
+            inline_style: InterfaceObjectMember::null(),
             lang_value: OptionalStringField::none(),
             installed_style: InstalledStyleField::none(),
             animation_subtree_style_generation: Cell::new(0),
@@ -1811,7 +1810,7 @@ impl ElementCore {
 
     /// The CSSOM object of the declarations of the element's style attribute, where it was asked for.
     #[inline(always)]
-    pub(super) fn inline_style(&self) -> &WrappableMember {
+    pub(super) fn inline_style(&self) -> &InterfaceObjectMember {
         &self.inline_style
     }
 
@@ -2000,7 +1999,7 @@ impl ElementCore {
             style_flags: Cell::new(0),
             custom_element_state: Cell::new(CUSTOM_ELEMENT_STATE_UNDEFINED),
             html_element_state: Cell::new(HTML_ELEMENT_STATE_OF_NEW_ELEMENT),
-            inline_style: WrappableMember::null(),
+            inline_style: InterfaceObjectMember::null(),
             lang_value: OptionalStringField::none(),
             installed_style: InstalledStyleField::none(),
             animation_subtree_style_generation: Cell::new(0),

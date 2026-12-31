@@ -7,6 +7,7 @@
 //! The use element, and the element instances of its shadow tree.
 //! https://svgwg.org/svg2-draft/struct.html#UseElement
 
+use crate::bindings_hooks::bindings_hooks;
 use crate::css::css_enums::keyword;
 use crate::css::parser::value_parser::parse_attribute_as_css_value;
 use crate::css::property_metadata::property_id;
@@ -14,16 +15,19 @@ use crate::css::style::arrival_walk::note_awaiting_preparation_for_style_computa
 use crate::css::style_value::StyleValueData;
 use crate::dom::attributes::changed_attribute_value;
 use crate::dom::attributes::{remove_an_attribute_by_name, set_an_attribute_value};
+use crate::dom::bindings::main_thread_and_node;
 use crate::dom::clone::{Cloning, clone_a_node};
+use crate::dom::document::is_temporary_document_for_fragment_parsing;
 use crate::dom::document_load_event_delayer::DocumentLoadEventDelayer;
 use crate::dom::element::as_element;
 use crate::dom::entry_node::EntryNode;
 use crate::dom::hooks::{HookException, IsSubtreeRoot};
 use crate::dom::id_map::get_an_element_by_id;
 use crate::dom::layout_invalidation::{LayoutTreeUpdateReason, set_needs_layout_tree_update};
+use crate::dom::node::NodeCell;
 use crate::dom::node_class::NodeClassId;
 use crate::dom::node_core::{DocumentReadyState, NodeMember, NodePointer};
-use crate::dom::node_ref::{NodeRef, RawNodeRef, RawNullableNodeRef};
+use crate::dom::node_ref::NodeRef;
 use crate::dom::pre_insert::{PreInsertValidity, pre_insert};
 use crate::dom::qualified_name::QualifiedNameImpl;
 use crate::dom::rare_extras::{ensure_svg_extras, svg_extras};
@@ -33,12 +37,13 @@ use crate::dom::shadow_root::create_user_agent_shadow_root;
 use crate::dom::slots::set_uses_document_style_sheets;
 use crate::dom::strings::BorrowedString;
 use crate::dom::trace::WrappableMember;
-use crate::editing::document_editing::WeakNode;
+use crate::dom::weak_node::WeakNode;
 use crate::html::hyperlink::href_or_xlink_href_value;
+use crate::html::image_provider::SharedResourceRequestMember;
 use crate::html::microsyntaxes::code_units;
 use crate::html::presentational_hints::{attribute, in_quirks_mode};
 use crate::html::style_element::StyleCore;
-use crate::stage::MainThread;
+use crate::stage::{MainThread, OnMainThread};
 use crate::svg::referrers::{DocumentReferrers, ReferencingStyle, ResourceIds, set_referenced_resource_ids};
 use crate::svg::svg_image_element::ImageElementState;
 use crate::svg::svg_svg_element::ActiveSvgView;
@@ -51,20 +56,22 @@ use liburl_rust::Url;
 use liburl_rust::url::{ExcludeFragment, percent_decode_bytes};
 use std::collections::{HashMap, HashSet};
 
-unsafe extern "C" {
-    /// The resource document that `use_element` fetches `url`, which has no fragment, into, shared with every use
-    /// element that refers to it, or null where the use element fetches nothing.
-    fn web_svg_use_element_resource_document(use_element: RawNodeRef, url: *const c_void) -> *mut c_void;
-    /// Has `resource_document` call rust_svg_use_element_resource_document_done() with `use_element` once its fetch has
-    /// ended, at once if it has, and has it fetch for the use element if it has not begun to. Answers the ID of the
-    /// callback, or 0 where it ran at once.
-    fn web_svg_resource_document_add_callback_and_fetch(
-        resource_document: NonNull<c_void>,
-        use_element: RawNodeRef,
-    ) -> u64;
-    fn web_svg_resource_document_remove_callback(resource_document: NonNull<c_void>, callback_id: u64);
-    /// The document that `resource_document` parsed, or null until its fetch has given one.
-    fn web_svg_resource_document_document(resource_document: NonNull<c_void>) -> RawNullableNodeRef;
+/// How the bindings fetch the documents that use elements refer to.
+pub struct ResourceDocumentHooks {
+    /// Fetches the document at the URL, which has no fragment, for the use element, or shares the fetch of another use
+    /// element. Calls resource_document_done() with the use element once the fetch has ended, at once if it has.
+    /// Answers what the use element waits for, a cell, if it does. Runs no script.
+    pub fetch: fn(use_element: &NodeCell, &Url) -> Option<NonNull<c_void>>,
+    /// Has the use element no longer wait for the fetch.
+    ///
+    /// # Safety
+    ///
+    /// The cell must be a live one that fetch() answered.
+    pub stop_waiting: unsafe fn(NonNull<c_void>, use_element: &NodeCell),
+}
+
+fn resource_document_hooks(_main_thread: &mut MainThread<'_>) -> &'static ResourceDocumentHooks {
+    &bindings_hooks().resource_documents
 }
 
 const WIDTH: usize = ak::fly_string_raw!("width");
@@ -112,7 +119,7 @@ enum SvgUse {
     UseElement(UseElementState),
     SvgElement(InstancesField, Box<ActiveSvgView>),
     StyleElement(InstancesField, Box<StyleCore>),
-    FeImageElement(InstancesField, WrappableMember),
+    FeImageElement(InstancesField, SharedResourceRequestMember),
     ImageElement(InstancesField, Box<ImageElementState>),
     Document(Box<DocumentUseElements>),
 }
@@ -141,8 +148,10 @@ struct UseElementState {
     href: RefCell<Option<Url>>,
     reclone_pending: Cell<bool>,
     needs_parsing_complete_reclone: Cell<bool>,
-    resource_document: WrappableMember,
-    resource_document_callback_id: Cell<u64>,
+    /// What the use element waits for to have the document that its URL refers to, unless that is its own document.
+    awaited_resource_document: WrappableMember,
+    /// That document, once it is fetched.
+    resource_document: NodeMember,
     load_event_delayer: RefCell<Option<DocumentLoadEventDelayer>>,
     // NB: The links of the list of the registered use elements of the document, see DocumentUseElements.
     is_registered: Cell<bool>,
@@ -171,6 +180,7 @@ unsafe impl Trace for SvgUseField {
             Some(SvgUse::UseElement(state)) => {
                 state.corresponding_element.trace(visitor);
                 state.corresponding_element_of_instance_root.trace(visitor);
+                state.awaited_resource_document.trace(visitor);
                 state.resource_document.trace(visitor);
                 state.previous_registered.trace(visitor);
                 state.next_registered.trace(visitor);
@@ -225,7 +235,7 @@ fn new_element_state(element: NodeRef) -> SvgUse {
         return SvgUse::StyleElement(InstancesField::new(), Box::default());
     }
     if element.class_id() == NodeClassId::SVGFEImageElement {
-        return SvgUse::FeImageElement(InstancesField::new(), WrappableMember::null());
+        return SvgUse::FeImageElement(InstancesField::new(), SharedResourceRequestMember::null());
     }
     if element.class_id() == NodeClassId::SVGImageElement {
         return SvgUse::ImageElement(InstancesField::new(), Box::default());
@@ -249,7 +259,7 @@ pub(crate) fn ensure_svg_style_state<'a>(main_thread: &mut MainThread<'_>, style
 }
 
 /// The resource request of the feImage element `fe_image`, if it has some state.
-pub(crate) fn svg_fe_image_state<'a>(fe_image: NodeRef) -> Option<&'a WrappableMember> {
+pub(crate) fn svg_fe_image_state<'a>(fe_image: NodeRef) -> Option<&'a SharedResourceRequestMember> {
     match svg_use(fe_image)? {
         SvgUse::FeImageElement(_, resource_request) => Some(resource_request),
         _ => None,
@@ -259,7 +269,7 @@ pub(crate) fn svg_fe_image_state<'a>(fe_image: NodeRef) -> Option<&'a WrappableM
 pub(crate) fn ensure_svg_fe_image_state<'a>(
     main_thread: &mut MainThread<'_>,
     fe_image: NodeRef,
-) -> &'a WrappableMember {
+) -> &'a SharedResourceRequestMember {
     match ensure_svg_use(main_thread, fe_image, || new_element_state(fe_image)) {
         SvgUse::FeImageElement(_, resource_request) => resource_request,
         _ => unreachable!("an feImage element keeps its resource request with its element instances"),
@@ -387,8 +397,8 @@ pub(crate) fn creation_steps(main_thread: &mut MainThread<'_>, use_element: Node
             href: RefCell::new(None),
             reclone_pending: Cell::new(false),
             needs_parsing_complete_reclone: Cell::new(false),
-            resource_document: WrappableMember::null(),
-            resource_document_callback_id: Cell::new(0),
+            awaited_resource_document: WrappableMember::null(),
+            resource_document: NodeMember::null(),
             load_event_delayer: RefCell::new(None),
             is_registered: Cell::new(false),
             previous_registered: NodeMember::null(),
@@ -518,7 +528,7 @@ pub(crate) fn removing_steps(
     //     shadow tree that is being discarded. The insertion steps process the URL again.
     let state = use_state(use_element);
     if !use_element.is_connected() && state.load_event_delayer.borrow().is_some() {
-        stop_using_resource_document(use_element);
+        stop_using_resource_document(main_thread, use_element);
         state.href.replace(None);
     }
 }
@@ -576,20 +586,24 @@ fn node_containing_reference(use_element: NodeRef) -> NodeRef {
     corresponding_element(use_element).unwrap_or(use_element)
 }
 
+fn parse_href(use_element: NodeRef, href: &ak::Utf16String) -> Option<Url> {
+    node_containing_reference(use_element)
+        .document_object()
+        .encoding_parse_url(href.as_units())
+}
+
 // https://www.w3.org/TR/SVG2/linking.html#processingURL
 fn process_the_url(main_thread: &mut MainThread<'_>, use_element: NodeRef, href: Option<ak::Utf16String>) {
     // NB: A request for a document that is no longer referenced must neither update the shadow tree nor delay the load
     //     event.
-    stop_using_resource_document(use_element);
+    stop_using_resource_document(main_thread, use_element);
 
     // In all other cases, the URL is for a resource to be used in this SVG document. The user agent
     // must parse the URL to separate out the target fragment from the rest of the URL, and compare
     // it with the document base URL. If all parts other than the target fragment are equal, this is
     // a same-document URL reference, and processing the URL must continue as indicated in Identifying
     // the target element with the current document as the referenced document.
-    let href = node_containing_reference(use_element)
-        .document_object()
-        .encoding_parse_url(href.unwrap_or_default().as_units());
+    let href = parse_href(use_element, &href.unwrap_or_default());
     let is_same_document = href
         .as_ref()
         .is_some_and(|href| is_referenced_element_same_document(use_element, href));
@@ -606,7 +620,7 @@ fn process_the_url(main_thread: &mut MainThread<'_>, use_element: NodeRef, href:
     clone_element_tree_as_our_shadow_tree(main_thread, use_element, None);
 
     if let Some(url) = url_to_fetch {
-        fetch_the_document(use_element, url);
+        fetch_the_document(main_thread, use_element, url);
     }
 }
 
@@ -690,19 +704,25 @@ pub(crate) fn decode_fragment_identifier(fragment: &str) -> Vec<u16> {
 
 // https://svgwg.org/svg2-draft/linking.html#processingURL-target
 fn referenced_element(use_element: NodeRef) -> Option<NodeRef> {
-    let state = use_state(use_element);
-    let id = {
-        let href = state.href.borrow();
-        let href = href.as_ref()?;
-        let id = decode_fragment_identifier(href.fragment()?);
-        if !is_referenced_element_same_document(use_element, href) {
-            let resource_document = state.resource_document.get()?;
-            // SAFETY: The member keeps the resource document alive.
-            let document: Option<NodeRef> = unsafe { web_svg_resource_document_document(resource_document) }.into();
-            return get_an_element_by_id(document?, Utf16StringUnits::Utf16(&id));
-        }
-        id
-    };
+    let href = use_state(use_element).href.borrow();
+    element_referenced_by(use_element, href.as_ref()?)
+}
+
+/// The element `use_element` references, or will reference once its insertion steps have processed its URL.
+fn referenced_element_after_insertion(main_thread: &mut MainThread<'_>, use_element: NodeRef) -> Option<NodeRef> {
+    if use_state(use_element).href.borrow().is_some() {
+        return referenced_element(use_element);
+    }
+    let href = href_or_xlink_href_value(as_element(main_thread, use_element))?.to_utf16_string();
+    element_referenced_by(use_element, &parse_href(use_element, &href)?)
+}
+
+fn element_referenced_by(use_element: NodeRef, href: &Url) -> Option<NodeRef> {
+    let id = decode_fragment_identifier(href.fragment()?);
+    if !is_referenced_element_same_document(use_element, href) {
+        let resource_document = member(&use_state(use_element).resource_document)?;
+        return get_an_element_by_id(resource_document, Utf16StringUnits::Utf16(&id));
+    }
 
     // NB: A same-document reference resolves in the node tree that contains the use element, so a use element in a
     //     shadow tree references elements in that shadow tree. An element instance resolves its reference in the tree
@@ -722,25 +742,23 @@ fn referenced_element(use_element: NodeRef) -> Option<NodeRef> {
 
 fn discard_the_url(main_thread: &mut MainThread<'_>, use_element: NodeRef) {
     clone_element_tree_as_our_shadow_tree(main_thread, use_element, None);
-    stop_using_resource_document(use_element);
+    stop_using_resource_document(main_thread, use_element);
     use_state(use_element).href.replace(None);
 }
 
-fn stop_using_resource_document(use_element: NodeRef) {
+fn stop_using_resource_document(main_thread: &mut MainThread<'_>, use_element: NodeRef) {
     let state = use_state(use_element);
-    let callback_id = state.resource_document_callback_id.replace(0);
-    if let Some(resource_document) = state.resource_document.get()
-        && callback_id != 0
-    {
-        // SAFETY: The member keeps the resource document alive.
-        unsafe { web_svg_resource_document_remove_callback(resource_document, callback_id) };
+    if let Some(awaited) = state.awaited_resource_document.get() {
+        // SAFETY: The member keeps the cell alive.
+        unsafe { (resource_document_hooks(main_thread).stop_waiting)(awaited, use_element.cell()) };
     }
-    state.resource_document.clear();
+    state.awaited_resource_document.clear();
+    state.resource_document.set(None);
     state.load_event_delayer.replace(None);
 }
 
 // https://svgwg.org/svg2-draft/linking.html#processingURL-fetch
-fn fetch_the_document(use_element: NodeRef, mut url: Url) {
+fn fetch_the_document(main_thread: &mut MainThread<'_>, use_element: NodeRef, mut url: Url) {
     // NB: The fragment only identifies the target element within the fetched document, so every reference to the same
     //     external document shares one fetch and one parsed document. The spec allows this re-use under "Processing
     //     the subresource document".
@@ -753,34 +771,37 @@ fn fetch_the_document(use_element: NodeRef, mut url: Url) {
         return;
     }
 
-    let url = liburl_rust::RustUrl::from_url(&url);
-    // SAFETY: The use element is live, and the URL lives for the call.
-    let resource_document = unsafe { web_svg_use_element_resource_document(use_element, (&raw const url).cast()) };
-    let Some(resource_document) = NonNull::new(resource_document) else {
+    // AD-HOC: An element in a temporary document for fragment parsing does not fetch anything, so that markup parsed
+    //         into such a document, for example by the Sanitizer API, causes no network requests for elements that
+    //         are never inserted anywhere. The document is fetched once the element is inserted into another document.
+    if is_temporary_document_for_fragment_parsing(use_element.document()) {
         return;
-    };
+    }
 
-    // NB: The callback may run at once, so the state it reads is in place first.
     let state = use_state(use_element);
     state
         .load_event_delayer
         .replace(Some(DocumentLoadEventDelayer::new(use_element.document())));
-    state.resource_document.set(resource_document);
-    // SAFETY: The member keeps the resource document alive, and the use element is live.
-    let callback_id = unsafe { web_svg_resource_document_add_callback_and_fetch(resource_document, use_element) };
-    state.resource_document_callback_id.set(callback_id);
+    if let Some(awaited) = (resource_document_hooks(main_thread).fetch)(use_element.cell(), &url) {
+        state.awaited_resource_document.set(awaited);
+    }
 }
 
-/// Runs the steps of `use_element` for the end of the fetch of its resource document.
-#[unsafe(no_mangle)]
-pub extern "C" fn rust_svg_use_element_resource_document_done(use_element: EntryNode<'_>) {
-    let (mut main_thread, use_element) = use_element.enter();
+/// Runs the steps of `use_element` for the end of the fetch of its resource document, which gave a document unless it
+/// failed.
+pub fn resource_document_done(cx: impl OnMainThread, use_element: &NodeCell, resource_document: Option<&NodeCell>) {
+    let (mut main_thread, use_element) = main_thread_and_node(cx, use_element);
+    let state = use_state(use_element);
+    state.awaited_resource_document.clear();
+    state
+        .resource_document
+        .set(resource_document.map(|document| main_thread_and_node(cx, document).1.pointer()));
     // NB: Only a connected use element builds its shadow tree; the insertion steps build it otherwise.
     if use_element.is_connected() {
         let to_clone = referenced_element(use_element);
         clone_element_tree_as_our_shadow_tree(&mut main_thread, use_element, to_clone);
     }
-    use_state(use_element).load_event_delayer.replace(None);
+    state.load_event_delayer.replace(None);
 }
 
 // https://svgwg.org/svg2-draft/struct.html#UseShadowTree
@@ -805,7 +826,7 @@ fn clone_element_tree_as_our_shadow_tree(
     let Some(to_clone) = to_clone else {
         return;
     };
-    if !is_valid_reference_element(use_element, to_clone) {
+    if !is_valid_reference_element(main_thread, use_element, to_clone) {
         return;
     }
     // The ‘use’ element references another element, a copy of which is rendered in place of the ‘use’ in the document.
@@ -917,7 +938,11 @@ fn clone_as_element_instance(
     instance
 }
 
-fn is_valid_reference_element(use_element: NodeRef, reference_element: NodeRef) -> bool {
+fn is_valid_reference_element(
+    main_thread: &mut MainThread<'_>,
+    use_element: NodeRef,
+    reference_element: NodeRef,
+) -> bool {
     // If the referenced element that results from resolving the URL is not an SVG element, then the reference is
     // invalid and the ‘use’ element is in error.
     // AD-HOC: So is a reference to a foreignObject element, whose content is not copied.
@@ -931,10 +956,19 @@ fn is_valid_reference_element(use_element: NodeRef, reference_element: NodeRef) 
     // indirectly reference a element to create a circular dependency is an invalid circular reference. The ‘use’
     // element or element instance whose shadow tree would create the circular reference is in error and must not be
     // rendered by the user agent.
-    !would_create_circular_reference(use_element, reference_element)
+    // AD-HOC: So is one whose shadow tree would have too many instances of other ‘use’ elements in it. References that
+    //         each lead to several others make their number grow exponentially.
+    !would_create_circular_reference_or_too_many_instances(main_thread, use_element, reference_element)
 }
 
-fn would_create_circular_reference(use_element: NodeRef, target: NodeRef) -> bool {
+/// How many instances of other use elements the shadow tree of a use element can have in it, nested ones included.
+const MAXIMUM_NESTED_INSTANCES: usize = 10_000;
+
+fn would_create_circular_reference_or_too_many_instances(
+    main_thread: &mut MainThread<'_>,
+    use_element: NodeRef,
+    target: NodeRef,
+) -> bool {
     let mut visited = HashSet::new();
     let mut shadow_root = Some(use_element.root()).filter(|root| root.is_shadow_root());
     while let Some(root) = shadow_root
@@ -948,22 +982,43 @@ fn would_create_circular_reference(use_element: NodeRef, target: NodeRef) -> boo
         }
         shadow_root = Some(host.root()).filter(|root| root.is_shadow_root());
     }
-    would_create_circular_reference_from(target, &mut visited)
+    let mut remaining_instances = MAXIMUM_NESTED_INSTANCES;
+    would_create_circular_reference_or_too_many_instances_from(
+        main_thread,
+        target,
+        &mut visited,
+        &mut remaining_instances,
+    )
 }
 
-fn would_create_circular_reference_from(target: NodeRef, visited: &mut HashSet<NodePointer>) -> bool {
+fn would_create_circular_reference_or_too_many_instances_from(
+    main_thread: &mut MainThread<'_>,
+    target: NodeRef,
+    visited: &mut HashSet<NodePointer>,
+    remaining_instances: &mut usize,
+) -> bool {
     if !visited.insert(target.pointer()) {
         return true;
     }
-    let found_circular_reference = target
+    let found = target
         .inclusive_descendants()
         .filter(|node| is_use_element(*node))
         .any(|nested| {
-            referenced_element(nested)
-                .is_some_and(|referenced| would_create_circular_reference_from(referenced, visited))
+            if *remaining_instances == 0 {
+                return true;
+            }
+            *remaining_instances -= 1;
+            referenced_element_after_insertion(main_thread, nested).is_some_and(|referenced| {
+                would_create_circular_reference_or_too_many_instances_from(
+                    main_thread,
+                    referenced,
+                    visited,
+                    remaining_instances,
+                )
+            })
         });
     visited.remove(&target.pointer());
-    found_circular_reference
+    found
 }
 
 /// Runs the steps of `use_element` for its preparation for its style computation, which clone its shadow tree anew
@@ -1087,7 +1142,7 @@ fn remove_from_use_elements_that_reference(main_thread: &mut MainThread<'_>, ele
 
 /// Has the element instances of `element`, an SVG element that changed, and the use elements that reference it, follow
 /// the change.
-pub(super) fn svg_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
+pub(crate) fn svg_element_changed(main_thread: &mut MainThread<'_>, element: NodeRef) {
     invalidate_element_instances(main_thread, element, ElementInstancesToInvalidate::All);
     update_use_elements_that_reference(main_thread, element);
 }
@@ -1098,14 +1153,15 @@ pub(super) fn svg_element_inserted(main_thread: &mut MainThread<'_>, element: No
 }
 
 /// Runs the removing steps of `element`, an SVG element that was removed from the tree whose root is `old_root`, for
-/// the markers it names, its element instances and the use elements that reference it. Answers whether the element was
-/// referenceable, rather than in or under the shadow tree of a use element.
+/// the markers or the shape it names, its element instances and the use elements that reference it. Answers whether the
+/// element was referenceable, rather than in or under the shadow tree of a use element.
 pub(super) fn svg_element_removed_from_tree(
     main_thread: &mut MainThread<'_>,
     element: NodeRef,
     old_root: NodeRef,
 ) -> bool {
     set_referenced_resource_ids(main_thread, element, ReferencingStyle::Element, ResourceIds::default());
+    set_referenced_resource_ids(main_thread, element, ReferencingStyle::Href, ResourceIds::default());
 
     let root = element.root();
     // NB: The entry of any other element instance that leaves its shadow tree does nothing until a prune drops it.

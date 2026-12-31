@@ -17,7 +17,6 @@
 #include <LibCamera/CaptureStream.h>
 #include <LibCore/Process.h>
 #include <LibCore/Timer.h>
-#include <LibDevTools/IndexedDBSerialization.h>
 #include <LibFetch/HTML/Scripting/RemoteEnvironmentSettings.h>
 #include <LibGC/Heap.h>
 #include <LibGfx/Bitmap.h>
@@ -26,20 +25,14 @@
 #include <LibIPC/ChannelEnd.h>
 #include <LibIPC/ReplyScope.h>
 #include <LibWeb/Bindings/MainThreadVM.h>
-#include <LibWeb/CSS/StyleScope.h>
 #include <LibWeb/CSS/StyleSheetIdentifier.h>
-#include <LibWeb/CSS/StyleSheetImport.h>
-#include <LibWeb/CSS/StyleSheetState.h>
 #include <LibWeb/Compositor/CompositorHost.h>
 #include <LibWeb/ContentSecurityPolicy/BlockingAlgorithms.h>
 #include <LibWeb/DOM/CharacterData.h>
 #include <LibWeb/DOM/Document.h>
 #include <LibWeb/DOM/Element.h>
-#include <LibWeb/DOM/MutationType.h>
 #include <LibWeb/DOM/Node.h>
-#include <LibWeb/DOM/NodeList.h>
 #include <LibWeb/DOM/ShadowRoot.h>
-#include <LibWeb/Editing/EditingHistory.h>
 #include <LibWeb/Fetch/Infrastructure/FetchController.h>
 #include <LibWeb/Fetch/Infrastructure/HTTP/Bodies.h>
 #include <LibWeb/Geolocation/GeolocationPositionResult.h>
@@ -78,7 +71,6 @@
 #include <LibWebCommon/WebView/PageTitle.h>
 #include <LibWebCommon/WebView/ZoomLevel.h>
 #include <WebContent/ConnectionFromClient.h>
-#include <WebContent/DevToolsIndexedDB.h>
 #include <WebContent/PageClient.h>
 #include <WebContent/PageHost.h>
 #include <WebContent/TestConnection.h>
@@ -279,22 +271,6 @@ void PageClient::set_has_focus(bool has_focus)
 
     page().invalidate_compositor_keyboard_scroll_state();
     m_has_focus = has_focus;
-
-    // The focus ring, the text caret, and selection highlight colors all depend on the window focus state, so every
-    // document the page hosts records again, which records the output that read the focus state again.
-    for (auto const& navigable : page().hosted_navigables()) {
-        if (!has_focus)
-            navigable->release_held_scroll_key();
-        auto document = navigable->active_document();
-        if (!document)
-            continue;
-        if (has_focus && navigable->is_local_root())
-            document->reset_cursor_blink_cycle();
-        // A writing suggestion is for the user typing in the window, so leaving the window drops it.
-        if (!has_focus)
-            Web::Editing::dismiss_writing_suggestion(*document);
-        Web::Painting::request_document_repaint(*document, Web::InvalidateDisplayList::PaintCommands);
-    }
 
     page().system_focus_changed();
 }
@@ -555,6 +531,8 @@ Gfx::Palette PageClient::palette() const
 void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 {
     m_palette_impl = impl;
+    // NB: The UI process falls back to the color of the system canvas when its theme changes.
+    m_last_reported_background_color.clear();
     page().invalidate_style_for_preference_change();
     // NB: Painting reads the palette's selection colors, which no style depends on.
     for (auto const& navigable : page().hosted_navigables()) {
@@ -566,6 +544,8 @@ void PageClient::set_palette_impl(Gfx::PaletteImpl& impl)
 
 void PageClient::set_preferred_color_scheme(Web::CSS::PreferredColorScheme color_scheme)
 {
+    // NB: The UI process falls back to the color of the system canvas when it sends this.
+    m_last_reported_background_color.clear();
     if (m_preferred_color_scheme == color_scheme)
         return;
     m_preferred_color_scheme = color_scheme;
@@ -1713,7 +1693,8 @@ String PageClient::page_did_make_request_for_testing(StringView action, Readonly
         //     before: wait for the one it sends back at this factor, as the UI process clamps it.
         m_pending_browser_zoom = WebView::clamp_zoom_level(factor);
         client().async_did_set_browser_zoom(m_id, factor);
-        Web::HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        auto pause_handle = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
+        Web::Platform::EventLoopPlugin::the().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
             return !self.m_pending_browser_zoom.has_value() || !self.is_connection_open();
         }));
     } else if (action == "set-device-pixel-ratio"sv) {
@@ -1726,7 +1707,8 @@ String PageClient::page_did_make_request_for_testing(StringView action, Readonly
             return {};
         m_pending_device_pixel_ratio_for_testing = ratio;
         client().async_did_set_device_pixel_ratio_for_testing(m_id, ratio);
-        Web::HTML::main_thread_event_loop().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
+        auto pause_handle = Web::HTML::main_thread_event_loop().pause(Web::HTML::EventLoop::UpdateTheRendering::No);
+        Web::Platform::EventLoopPlugin::the().spin_until(GC::create_function(GC::Heap::the(), GC::captures(*this), [](auto& self) {
             return !self.m_pending_device_pixel_ratio_for_testing.has_value() || !self.is_connection_open();
         }));
     } else if (action == "expire-cookies-with-time-offset"sv) {
@@ -1972,26 +1954,6 @@ void PageClient::color_picker_update(u64 request_id, Optional<Color> picked_colo
     page().color_picker_update(request_id, picked_color, state);
 }
 
-void PageClient::toggle_media_play_state()
-{
-    page().toggle_media_play_state();
-}
-
-void PageClient::toggle_media_mute_state()
-{
-    page().toggle_media_mute_state();
-}
-
-void PageClient::toggle_media_loop_state()
-{
-    page().toggle_media_loop_state();
-}
-
-void PageClient::toggle_media_controls_state()
-{
-    page().toggle_media_controls_state();
-}
-
 void PageClient::page_did_request_accept_dialog()
 {
     client().async_did_request_accept_dialog(m_id);
@@ -2127,16 +2089,9 @@ u64 PageClient::page_did_request_storage_usage(Web::HTML::EnvironmentId const& e
     return response->usage();
 }
 
-void PageClient::page_did_update_indexed_database(String const& url, Web::IndexedDB::TransactionChanges const& changes)
+void PageClient::page_did_update_indexed_database(String const& update)
 {
-    if (!has_devtools_client())
-        return;
-
-    auto update = DevTools::IndexedDB::serialize_update(url, changes);
-    if (update.is_empty())
-        return;
-
-    client().async_did_update_indexed_database(m_id, update.serialized());
+    client().async_did_update_indexed_database(m_id, update);
 }
 
 void PageClient::page_did_post_broadcast_channel_message(Web::HTML::PostedBroadcastChannelMessage const& message)
@@ -2603,6 +2558,10 @@ void PageClient::page_did_change_theme_color(Gfx::Color color)
 
 void PageClient::page_did_change_background_color(Gfx::Color color)
 {
+    // NB: Every recording of a display list reports the color, also those of an animation that never changes it.
+    if (m_last_reported_background_color == color)
+        return;
+    m_last_reported_background_color = color;
     client().async_did_change_background_color(m_id, color);
 }
 
@@ -2835,39 +2794,9 @@ void PageClient::close_worker_agent(Web::HTML::WorkerAgentId agent_id, Web::HTML
     client().async_close_worker_agent(m_id, agent_id, owner_token);
 }
 
-void PageClient::page_did_mutate_dom(Utf16FlyString const& type, Web::DOM::Node const& target, Web::DOM::NodeList& added_nodes, Web::DOM::NodeList& removed_nodes, GC::Ptr<Web::DOM::Node>, GC::Ptr<Web::DOM::Node>, Optional<Utf16FlyString> const& attribute_name)
+void PageClient::page_did_mutate_dom(Web::DOM::Node const& target, WebView::Mutation::Type mutation)
 {
-    Optional<WebView::Mutation::Type> mutation;
-
-    if (type == Web::DOM::MutationType::attributes) {
-        VERIFY(attribute_name.has_value());
-
-        auto const& element = as<Web::DOM::Element>(target);
-        mutation = WebView::AttributeMutation {
-            *attribute_name,
-            element.attribute(*attribute_name)
-        };
-    } else if (type == Web::DOM::MutationType::characterData) {
-        auto const& character_data = as<Web::DOM::CharacterData>(target);
-        mutation = WebView::CharacterDataMutation { Web::DOM::data_of(character_data).to_utf8_but_should_be_ported_to_utf16() };
-    } else if (type == Web::DOM::MutationType::childList) {
-        Vector<Web::UniqueNodeID> added;
-        added.ensure_capacity(added_nodes.length());
-
-        Vector<Web::UniqueNodeID> removed;
-        removed.ensure_capacity(removed_nodes.length());
-
-        for (auto i = 0u; i < added_nodes.length(); ++i)
-            added.unchecked_append(added_nodes.item(i)->unique_id());
-        for (auto i = 0u; i < removed_nodes.length(); ++i)
-            removed.unchecked_append(removed_nodes.item(i)->unique_id());
-
-        mutation = WebView::ChildListMutation { move(added), move(removed), target.child_count() };
-    } else {
-        VERIFY_NOT_REACHED();
-    }
-
-    auto mutation_message = WebView::Mutation { type.to_utf16_string().to_utf8(), target.unique_id(), {}, mutation.release_value() };
+    WebView::Mutation mutation_message { target.unique_id(), {}, move(mutation) };
     if (m_pending_dom_mutations.is_empty() && layout_read_by_serialization_is_up_to_date(target)) {
         send_dom_mutation(target, move(mutation_message));
         return;
@@ -3167,9 +3096,17 @@ Vector<Web::CSS::StyleSheetIdentifier> PageClient::list_style_sheets() const
         });
     }
 
-    Web::CSS::StyleScope::for_each_user_agent_stylesheet(document && document->in_quirks_mode(), Web::CSS::NamespaceStyleSheets::All, [&](auto&, auto const& identifier) {
-        results.append(identifier);
-    });
+    auto append_user_agent_style_sheet = [&](Utf16String url) {
+        results.append({
+            .type = Web::CSS::StyleSheetIdentifier::Type::UserAgent,
+            .url = move(url),
+        });
+    };
+    append_user_agent_style_sheet("CSS/Default.css"_utf16);
+    if (document && document->in_quirks_mode())
+        append_user_agent_style_sheet("CSS/QuirksMode.css"_utf16);
+    append_user_agent_style_sheet("MathML/Default.css"_utf16);
+    append_user_agent_style_sheet("SVG/Default.css"_utf16);
 
     return results;
 }

@@ -121,6 +121,48 @@
         println(`after moves: ${await children(toolbar)}, remaining in Articles: ${await children(parentId)}`);
         println(`redundant move: ${messages.some(message => message.event === "onMoved" && message.id === first.id)}`);
 
+        await reject("non-empty folder", "remove", folder.id);
+        await reject("remove toolbar", "removeTree", toolbar);
+        await reject("missing folder", "removeTree", "missing");
+        println(`after failed removals: ${await children(parentId)}`);
+
+        const remove = async (method, node) => {
+            const [before] = await call("get", node.id);
+            const result = await call(method, node.id);
+            const info = await event("onRemoved", node.id);
+            // The removed node has neither timestamps nor children.
+            const { dateAdded, dateGroupModified, ...removed } = before;
+            const matches = info.index === before.index && info.parentId === before.parentId && same(info.node, removed);
+            println(`${method} ${node.type} returned ${result}, matching event: ${matches}`);
+        };
+        await remove("remove", page);
+        await reject("remove twice", "remove", page.id);
+        await remove("remove", other);
+        await remove("removeTree", folder);
+        await reject("removed descendant", "get", first.id);
+        const childEvent = messages.some(message => message.event === "onRemoved" && message.id === first.id);
+        println(`removed child separately: ${childEvent}, remaining: ${await children(toolbar)}`);
+        const leaf = await create({ parentId: nested.id, url: "https://leaf.test/" });
+        await remove("removeTree", leaf);
+        println(`empty: ${(await call("getChildren", nested.id)).length === 0}`);
+        for (const [method, placeholder] of [["remove", null], ["removeTree", undefined]]) {
+            const node = await create({ title: `Callback ${method}` });
+            const result = await call(method, node.id, placeholder);
+            await event("onRemoved", node.id);
+            println(`optional ${method} callback: ${result}`);
+        }
+        await reject("extra remove argument", "remove", nested.id, "invalid");
+        const datedRemoval = { id: "date-removal", type: "folder", title: "Removal", dateAdded: 1, lastModified: 0, children: [{ id: "old-item", type: "bookmark", url: "https://old.test/", dateAdded: 1, lastModified: 0 }] };
+        const removalError = await internals.changeHistoryForTesting(
+            "bookmarks-set",
+            JSON.stringify({ extension: id, items: [datedRemoval] })
+        );
+        if (removalError) throw new Error(removalError);
+        await call("remove", "old-item");
+        await event("onRemoved", "old-item");
+        const [removalParent] = await call("get", "date-removal");
+        println(`remove folder date: ${removalParent.dateGroupModified > 0}`);
+
         const datedSource = { id: "date-source", type: "folder", title: "Source", dateAdded: 1, lastModified: 0, children: [{ id: "date-item", type: "bookmark", url: "https://date.test/", dateAdded: 1, lastModified: 0 }] };
         const datedTarget = { id: "date-target", type: "folder", title: "Target", dateAdded: 1, lastModified: 0, children: [] };
         const dateError = await internals.changeHistoryForTesting(
@@ -135,14 +177,23 @@
         println(`move folder dates: ${sourceAfterMove.dateGroupModified > 0 && targetAfterMove.dateGroupModified > 0 && datedMove.parentId === "date-target"}`);
 
         const staleItem = { id: "stale", type: "folder", title: "Old", dateAdded: 1, lastModified: 0, children: [] };
+        const stalePage = { id: "stale-page", type: "bookmark", title: "Old page", url: "https://example.test/", dateAdded: 1, lastModified: 0 };
         const staleError = await internals.changeHistoryForTesting(
             "bookmarks-set",
-            JSON.stringify({ extension: id, items: [staleItem] })
+            JSON.stringify({ extension: id, items: [staleItem, stalePage] })
         );
         if (staleError) throw new Error(staleError);
+        const unchangedDate = await call("update", "stale", { title: "Old" });
+        println(`same title kept timestamp: ${unchangedDate.dateGroupModified === 0}`);
         const updatedDate = await call("update", "stale", { title: "New" });
         await event("onChanged", "stale");
         println(`updated old timestamp: ${updatedDate.dateGroupModified > 0}`);
+        const pageTimestamp = () => internals.changeHistoryForTesting(
+            "bookmarks-last-modified", JSON.stringify({ extension: id, id: "stale-page" })
+        );
+        const oldPageTimestamp = await pageTimestamp();
+        await call("update", "stale-page", { title: "Old page" });
+        println(`unchanged bookmark timestamp updated: ${oldPageTimestamp === "0" && Number(await pageTimestamp()) > 0}`);
         let deepTree = { id: "f62", type: "folder", title: "62", children: [] };
         for (let depth = 61; depth > 0; --depth)
             deepTree = { id: `f${depth}`, type: "folder", title: String(depth), children: [deepTree] };

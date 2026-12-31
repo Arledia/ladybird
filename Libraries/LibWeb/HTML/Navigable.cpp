@@ -16,10 +16,10 @@
 #include <LibWeb/HTML/RemoteNavigable.h>
 #include <LibWeb/HTML/SourceSnapshotParams.h>
 #include <LibWeb/HTML/TokenizedFeatures.h>
-#include <LibWeb/HTML/UserNavigationInvolvement.h>
 #include <LibWeb/Page/Page.h>
 #include <LibWeb/WebIDL/DOMException.h>
 #include <LibWebCommon/HTML/ActivateTab.h>
+#include <LibWebCommon/HTML/UserNavigationInvolvement.h>
 #include <LibWebCommon/HTML/WebViewHints.h>
 
 namespace Web::HTML {
@@ -435,6 +435,11 @@ HTML::SandboxingFlagSet web_html_remote_navigable_active_document_sandboxing_fla
 bool web_html_remote_navigable_active_document_has_cross_site_ancestor(HTML::Navigable* navigable)
 {
     return as<HTML::RemoteNavigable>(*navigable).active_document_has_cross_site_ancestor();
+}
+
+bool web_html_remote_navigable_active_window_has_sticky_activation(HTML::Navigable* navigable)
+{
+    return as<HTML::RemoteNavigable>(*navigable).active_window_has_sticky_activation();
 }
 
 HTML::Navigable* web_html_remote_navigable_one_permitted_sandboxed_navigator(HTML::Navigable* navigable)

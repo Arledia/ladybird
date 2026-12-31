@@ -6,7 +6,6 @@
  */
 
 use std::cell::{Cell, RefCell};
-use std::ffi::c_void;
 use std::sync::Arc;
 
 use ak::Utf16FlyString;
@@ -26,12 +25,11 @@ use crate::css::style_sheet::visit_rules_with_layer_ranks;
 use crate::css::style_value::{RetainedString, RetainedStyleValueData, StyleValueData, retained_style_values_equal};
 use crate::css::typed_om::{RegisteredSyntax, RetainedStyleValue};
 use crate::dom::cssom_view::viewport_rect;
-use crate::dom::entry_node::EntryNode;
 use crate::dom::node::NodeCell;
 use crate::dom::node_ref::NodeRef;
 use crate::fast_hash::FastMap;
 use crate::render_state::{ArenaChange, BegunRead};
-use crate::stage::OnMainThread;
+use crate::stage::{MainThread, OnMainThread};
 
 /// https://drafts.css-houdini.org/css-properties-values-api/#custom-property-registration
 /// A registered custom property has a custom property registration that contains all the data necessary to treat it
@@ -200,26 +198,20 @@ pub(crate) fn initial_values_read_the_viewport(document: NodeRef) -> bool {
     })
 }
 
-/// What the initial value of the custom property registered with the name whose raw identity is `name` computes to,
-/// retained for the caller, or null where it is not registered or has no initial value.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_registered_custom_property_initial_value(
-    document: EntryNode<'_>,
-    name: usize,
-) -> *const c_void {
-    let (_, document) = document.enter();
-    // SAFETY: The caller keeps the name alive for the call.
-    let name = unsafe { Utf16FlyString::from_raw_borrowed(name) };
+/// What the initial value of the custom property registered as `name` computes to, or none where it is not registered
+/// or has no initial value.
+pub(crate) fn registered_custom_property_initial_value(
+    document: NodeRef,
+    name: &Utf16FlyString,
+) -> Option<RetainedStyleValueData> {
     let style = style_of(&document);
     let registered_property_set = style.registered_property_set.borrow();
     let from_rules = style.registered_properties_from_css_property_rules.borrow();
     registered_property_set
-        .get(&name)
-        .or_else(|| from_rules.get(&name))
+        .get(name)
+        .or_else(|| from_rules.get(name))
         .filter(|registration| registration.initial_value.is_some())
-        .map_or(std::ptr::null(), |registration| {
-            registration.compute_initial_value(document).into_raw().cast()
-        })
+        .map(|registration| registration.compute_initial_value(document))
 }
 
 fn did_change_custom_property_registrations(document: NodeRef) {
@@ -237,17 +229,16 @@ fn did_change_custom_property_registrations(document: NodeRef) {
 
 /// Once the registrations changed, names again to the style engine what every environment an element holds hands down,
 /// before the transaction that derives records under them.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_republish_custom_property_environments_for_style_update(
-    document: EntryNode<'_>,
+pub(super) fn republish_custom_property_environments_if_needed(
+    main_thread: &MainThread<'_>,
+    document: NodeRef,
     read: &BegunRead,
 ) {
-    let (main_thread, document) = document.enter();
     if style_of(&document)
         .custom_property_environments_need_republishing
         .take()
     {
-        republish_element_custom_property_environments(&main_thread, document, read);
+        republish_element_custom_property_environments(main_thread, document, read);
     }
 }
 
@@ -334,9 +325,7 @@ fn update_registrations_of_property_rules(document: NodeRef) {
 
 /// Brings the registry that the style engine resolves substitutions against up to date with the registrations of
 /// `document`.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_update_custom_property_registry_for_style_update(document: EntryNode<'_>) {
-    let (_, document) = document.enter();
+pub(super) fn update_custom_property_registry(document: NodeRef) {
     update_registrations_of_property_rules(document);
     // NB: The registry also gives substitutions the URLs they parse against, so a document without registrations makes
     //     one, too.
@@ -346,9 +335,7 @@ pub extern "C" fn style_engine_update_custom_property_registry_for_style_update(
 }
 
 /// Drops the computed initial values of `document` that read the viewport, for the next style update to compute again.
-#[unsafe(no_mangle)]
-pub extern "C" fn style_engine_invalidate_registered_initial_values_for_viewport_change(document: EntryNode<'_>) {
-    let (_, document) = document.enter();
+pub(crate) fn invalidate_registered_initial_values_for_viewport_change(document: NodeRef) {
     let Some(style) = document.document_core().style().get() else {
         return;
     };

@@ -35,15 +35,7 @@ use std::cell::{Cell, RefCell};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-unsafe extern "C" {
-    /// Whether a style update of `document` flew, whose styles the document has not installed yet.
-    fn web_css_has_flown_style_update(document: &NodeCell) -> bool;
-}
-
-pub(crate) fn has_flown_style_update(document: NodeRef) -> bool {
-    // SAFETY: The document is live.
-    unsafe { web_css_has_flown_style_update(document.cell()) }
-}
+unsafe extern "C" {}
 
 /// Adds the faces of a font computer to the table that it publishes.
 pub type AddFontFaces<'a> = &'a dyn Fn(&mut FontFaceTable);
@@ -121,7 +113,12 @@ impl FontComputerState {
 
     // Every change to what a font resolution would answer passes through here. Nothing else may touch
     // environment_generation.
-    fn bump_environment_generation(&self) -> u64 {
+    fn bump_environment_generation(&self, document: Option<NodeRef>) -> u64 {
+        if let Some(document) = document
+            && let Some(host) = document.document_core().style_engine_host()
+        {
+            host.engine_memo().needs_pass_for_read.set(true);
+        }
         let generation = next_environment_generation();
         self.environment_generation.set(generation);
         self.has_published_font_faces.set(false);
@@ -202,7 +199,7 @@ impl FontComputerState {
         // NB: A style update resolves fonts, and publishes the feature values for the current font environment
         //     generation. One that a geometry read deferred runs before anything is forgotten, so that it does not
         //     publish feature values that are changing for the generation they have changed by.
-        if !has_flown_style_update(document) {
+        if !document.document_core().has_flown_style_update() {
             super::sheet_input::flush_deferred_style_change_event(document);
         }
         self.has_published_font_feature_values.set(false);
@@ -213,7 +210,7 @@ impl FontComputerState {
 
     /// Forgets the cascades of the requests that name a family, and has the elements that use them resolve again.
     fn clear_computed_font_cache(&self, document: NodeRef, family: &Utf16FlyString) {
-        let generation = self.bump_environment_generation();
+        let generation = self.bump_environment_generation(Some(document));
         // The forgotten cascades of the requests that only name the family through a generic one.
         let mut font_lists = Vec::new();
         self.memo().forget_matching(generation, |request, font_list| {
@@ -289,7 +286,7 @@ impl FontComputerState {
         add_faces: AddFontFaces<'_>,
     ) {
         let document = document.map(|document| crate::dom::bindings::node(cx, document));
-        let generation = self.bump_environment_generation();
+        let generation = self.bump_environment_generation(document);
         let memo = self.memo();
         if !memo.begin_change(generation, families) {
             return;
@@ -328,7 +325,7 @@ impl FontComputerState {
     // now: one whose font-family names one of the families, or whose cascade is one of the font lists. Beside a style
     // transaction that flew, the elements are found once its drain has installed the styles it computed.
     fn record_font_input_changes(&self, document: NodeRef, mut changes: FontInputChanges) {
-        if has_flown_style_update(document) {
+        if document.document_core().has_flown_style_update() {
             let mut beside = self.beside_flown_transaction.borrow_mut();
             let stashed = &mut beside.get_or_insert_default().changes;
             stashed.families.append(&mut changes.families);
@@ -348,7 +345,7 @@ impl FontComputerState {
     // metrics of a filled cascade's first available font; every other style keeps its record, and the boxes whose text a
     // filled cascade renders lay out again.
     fn fill_loaded_font_faces(&self, document: NodeRef, mut loaded_face_fills: Vec<LoadedFaceFill>) {
-        if has_flown_style_update(document) {
+        if document.document_core().has_flown_style_update() {
             self.beside_flown_transaction
                 .borrow_mut()
                 .get_or_insert_default()
@@ -509,14 +506,4 @@ fn add_declared_font_feature_values(sheet: &NativeStyleSheet, declarations: &mut
             _ => return,
         });
     });
-}
-
-#[cfg(test)]
-mod test_stubs {
-    use super::NodeCell;
-
-    #[unsafe(no_mangle)]
-    extern "C" fn web_css_has_flown_style_update(_: &NodeCell) -> bool {
-        false
-    }
 }

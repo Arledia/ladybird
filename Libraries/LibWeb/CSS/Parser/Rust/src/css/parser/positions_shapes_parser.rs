@@ -1505,8 +1505,8 @@ fn parse_border_shape(context: &ParseContext, property: u16, values: &[Component
     })
 }
 
-/// Whether `name` names a gradient function, an image that needs no fetching.
-fn is_gradient_function_name(name: &[u16]) -> bool {
+/// Whether `name` names a gradient function or image(), an image that needs no fetching.
+fn is_generated_image_function_name(name: &[u16]) -> bool {
     super::images_gradients_parser::is_image_function_name(name)
         && !equals_ascii_case_insensitive(name, b"image-set")
         && !equals_ascii_case_insensitive(name, b"-webkit-image-set")
@@ -1522,9 +1522,9 @@ fn parse_shape_outside(context: &ParseContext, property: u16, values: &[Componen
         .collect::<Vec<_>>()
         .as_slice()
         && let Some((name, arguments)) = value.function()
-        && is_gradient_function_name(name)
+        && is_generated_image_function_name(name)
     {
-        return super::images_gradients_parser::parse_gradient(context, property, name, arguments);
+        return super::images_gradients_parser::parse_generated_image(context, property, name, arguments);
     }
     if let Some(value) = values
         .iter()
@@ -1558,7 +1558,11 @@ fn parse_shape_outside(context: &ParseContext, property: u16, values: &[Componen
             box_value = Some(shape_box(tokens.consume_a_token())?);
         }
     }
-    match (shape, box_value) {
+    // https://drafts.csswg.org/css-shapes-1/#shape-outside-property
+    // NB: margin-box is the box of a shape that names none, so it is left out like other default values.
+    let names_default_box = shape.is_some()
+        && matches!(&box_value, Some(StyleValueData::Keyword { keyword }) if *keyword == keyword::MARGIN_BOX);
+    match (shape, box_value.filter(|_| !names_default_box)) {
         (Some(shape), Some(box_value)) => Some(StyleValueData::ValueList {
             values: RetainedStyleValueDataList::from_retained_values(vec![retained(shape), retained(box_value)]),
             separator: 0,
@@ -2373,7 +2377,7 @@ pub(crate) fn parse_geometry_property(
                 ["inset", "xywh", "rect", "circle", "ellipse", "polygon", "path", "shape"]
                     .iter()
                     .any(|expected| equals_ascii_case_insensitive(name, expected.as_bytes()))
-                    || is_gradient_function_name(name)
+                    || is_generated_image_function_name(name)
             })
         });
         if !is_shape_outside_value {
